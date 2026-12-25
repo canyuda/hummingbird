@@ -46,7 +46,7 @@ Hummingbird is a self-hosted notification gateway: a **4.2 MB** (Windows x64 `v0
 |---|---|---|
 | Idle RSS | < 16 MB | **7.5 MB** (macOS arm64 baseline) |
 | Binary size (frontend embedded) | < 20 MB (~7 MB practical target) | **4.24 MB** (Windows x64 `v0.3.0` release) |
-| Unit tests | — | **76/76** passed (0 warnings) |
+| Unit tests | — | **78/78** passed (0 warnings) |
 | Cross-platform HTTP E2E | — | **`tests/http_e2e.rs` 2/2** passed (incl. `503` concurrency cap) |
 
 ## 📮 Supported Channels (13)

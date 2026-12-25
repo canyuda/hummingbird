@@ -145,9 +145,10 @@ pub fn backoff_ms(base_ms: u64, retry_index: u32) -> u64 {
     base_ms.saturating_mul(1u64 << retry_index.saturating_sub(1).min(31))
 }
 
-/// 毫秒 → SQLite datetime 修饰符（小数秒格式）
+/// 毫秒 → SQLite datetime 修饰符（向上取整到整秒，确保正延迟在 datetime('now') 下严格位于未来，
+/// 既避免 base_ms < 1000 退化为 0 秒立即重投，也保证 drain 乐观占位一定改写 next_retry_at）
 pub fn ms_modifier(ms: u64) -> String {
-    format!("+{}.{:03} seconds", ms / 1000, ms % 1000)
+    format!("+{} seconds", ms.div_ceil(1000))
 }
 
 /// 过期异步重试日志的真实已重试次数（attempts 含首发，因此 retries = attempts - 1）
@@ -254,5 +255,16 @@ mod tests {
         assert_eq!(expired_retries(1), 0);
         assert_eq!(expired_retries(2), 1);
         assert_eq!(expired_retries(0), 0);
+    }
+
+    #[test]
+    fn ms_modifier_rounds_subsecond_up_to_whole_seconds() {
+        assert_eq!(ms_modifier(0), "+0 seconds");
+        assert_eq!(ms_modifier(1), "+1 seconds");
+        assert_eq!(ms_modifier(100), "+1 seconds");
+        assert_eq!(ms_modifier(999), "+1 seconds");
+        assert_eq!(ms_modifier(1000), "+1 seconds");
+        assert_eq!(ms_modifier(1001), "+2 seconds");
+        assert_eq!(ms_modifier(5000), "+5 seconds");
     }
 }

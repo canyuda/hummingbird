@@ -1094,6 +1094,15 @@ mod tests {
         })
     }
 
+    fn wait_lazy_drain(state: &AppState) {
+        let start = std::time::Instant::now();
+        while state.drain_inflight.load(Ordering::SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(2), "lazy drain stuck");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(state.inflight.wait_idle(Duration::from_secs(2)));
+    }
+
     #[test]
     fn sync_retry_succeeds_on_third_attempt() {
         let sender = Arc::new(FakeChannelSender::with_script(vec![
@@ -1169,7 +1178,7 @@ mod tests {
         let (_tmp, state) = test_state(sender.clone());
         let (_tpl, _cid, token) = seed_task_with_channel(
             &state,
-            Some(json!({"enabled": true, "max": 3, "mode": "async", "base_ms": 100})),
+            Some(json!({"enabled": true, "max": 3, "mode": "async", "base_ms": 60_000})),
             None,
             true,
         );
@@ -1183,6 +1192,7 @@ mod tests {
                 dedup_key: None,
             }],
         );
+        wait_lazy_drain(&state);
         assert_eq!(code, 200);
         assert_eq!(body["batch_id"], Value::Null);
         assert_eq!(body["results"][0]["status"], "retrying");
@@ -1203,6 +1213,36 @@ mod tests {
         assert_eq!(logs[0].0, "ok");
         assert_eq!(logs[0].1, 1);
         assert_eq!(logs[0].3, Some(logs[0].4));
+    }
+
+    #[test]
+    fn enqueue_retry_subsecond_base_ms_is_strictly_future() {
+        let sender = Arc::new(FakeChannelSender::with_script(vec![]));
+        let (_tmp, state) = test_state(sender);
+        let (tpl, cid, _token) = seed_task_with_channel(&state, None, None, true);
+        enqueue_retry(
+            &state,
+            1,
+            tpl,
+            cid,
+            &OutMessage::text("t", "b"),
+            Some("err".into()),
+            &RetryPolicy {
+                enabled: true,
+                max: 3,
+                mode: RetryMode::Async,
+                base_ms: 100,
+            },
+        );
+        let is_future: i64 = state.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT next_retry_at > created_at FROM retry_queue",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(is_future, 1);
     }
 
     #[test]
@@ -1294,12 +1334,7 @@ mod tests {
         assert_eq!(queue_count(&state), 1);
 
         // 等待步骤 2 触发的懒 drain 线程收口，避免与后续 backdate + drain(&state_def) 竞态
-        let wait_drain = std::time::Instant::now();
-        while state.drain_inflight.load(Ordering::SeqCst) {
-            assert!(wait_drain.elapsed() < Duration::from_secs(2), "lazy drain stuck");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(state.inflight.wait_idle(Duration::from_secs(2)));
+        wait_lazy_drain(&state);
 
         // 3) 2 小时前的 deferred 条目不应被 1 小时过期规则清扫
         state.db.with_conn(|conn| {
@@ -1769,12 +1804,7 @@ mod tests {
         assert_eq!(queue_count(&state), 1);
 
         // 等待 do_push 触发的懒 drain 线程收口，避免与紧随的显式 drain(&state) 竞态
-        let wait_drain = std::time::Instant::now();
-        while state.drain_inflight.load(Ordering::SeqCst) {
-            assert!(wait_drain.elapsed() < Duration::from_secs(2), "lazy drain stuck");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(state.inflight.wait_idle(Duration::from_secs(2)));
+        wait_lazy_drain(&state);
 
         assert_eq!(crate::api_admin::settings_put(&state, &mk_settings(json!({"maintenance_mode": "off"}))).0, 200);
         drain(&state);
