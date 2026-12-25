@@ -73,10 +73,6 @@ pub fn json_resp(status: u16, body: &Value) -> Response<std::io::Cursor<Vec<u8>>
         .with_header(ctype("application/json"))
 }
 
-pub fn error_resp(status: u16, msg: &str) -> Response<std::io::Cursor<Vec<u8>>> {
-    json_resp(status, &serde_json::json!({ "error": msg }))
-}
-
 pub fn ctype(mime: &str) -> Header {
     Header::from_bytes(&b"Content-Type"[..], mime.as_bytes()).unwrap()
 }
