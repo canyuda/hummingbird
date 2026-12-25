@@ -45,7 +45,9 @@ fn cleanup(path: &std::path::Path) {
 
 struct MockHook {
     addr: String,
-    received: Arc<Mutex<Vec<(String, String)>>>,
+    received: Arc<Mutex<Vec<(String, String, HashMap<String, String>)>>>,
+    hold_started: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    hold_release: Arc<(Mutex<bool>, std::sync::Condvar)>,
     shutdown: Arc<AtomicBool>,
     server: Arc<tiny_http::Server>,
     thread: Option<thread::JoinHandle<()>>,
@@ -56,11 +58,15 @@ impl MockHook {
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind mock hook"));
         let addr = server.server_addr().to_ip().unwrap().to_string();
         let received = Arc::new(Mutex::new(Vec::new()));
+        let hold_started = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let hold_release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let counts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
 
         let srv = Arc::clone(&server);
         let rec = Arc::clone(&received);
+        let hs = Arc::clone(&hold_started);
+        let hr = Arc::clone(&hold_release);
         let sd = Arc::clone(&shutdown);
         let cnt = Arc::clone(&counts);
         let thread = thread::spawn(move || {
@@ -69,10 +75,33 @@ impl MockHook {
                     break;
                 }
                 let path = req.url().to_string();
+                let headers: HashMap<String, String> = req
+                    .headers()
+                    .iter()
+                    .map(|h| (h.field.as_str().as_str().to_ascii_lowercase(), h.value.as_str().to_string()))
+                    .collect();
                 let mut body = String::new();
                 let _ = req.as_reader().read_to_string(&mut body);
-                rec.lock().unwrap().push((path.clone(), body));
+                rec.lock().unwrap().push((path.clone(), body, headers));
 
+                if path.starts_with("/hold") {
+                    {
+                        let (lock, cvar) = &*hs;
+                        let mut started = lock.lock().unwrap();
+                        *started = true;
+                        cvar.notify_all();
+                    }
+                    let (lock, cvar) = &*hr;
+                    let mut rel = lock.lock().unwrap();
+                    while !*rel && !sd.load(Ordering::SeqCst) {
+                        rel = cvar.wait(rel).unwrap();
+                    }
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(r#"{"code":0,"ok":true}"#)
+                            .with_status_code(200),
+                    );
+                    continue;
+                }
                 if path.starts_with("/always-fail") {
                     let _ = req.respond(
                         tiny_http::Response::from_string(r#"{"code":1}"#).with_status_code(500),
@@ -105,6 +134,8 @@ impl MockHook {
         Self {
             addr,
             received,
+            hold_started,
+            hold_release,
             shutdown,
             server,
             thread: Some(thread),
@@ -189,6 +220,36 @@ impl Client {
         (status, text, bytes, set_cookie)
     }
 
+    fn raw_req(
+        &mut self,
+        method: &str,
+        path: &str,
+        xhr: bool,
+        bearer: Option<&str>,
+        raw_body: &str,
+    ) -> (u16, String) {
+        let url = format!("{}{}", self.base, path);
+        let mut r = self.agent.request(method, &url);
+        if let Some(ck) = &self.cookie {
+            r = r.set("Cookie", ck);
+        }
+        if xhr {
+            r = r.set("X-Requested-With", "XMLHttpRequest");
+        }
+        if let Some(tok) = bearer {
+            r = r.set("Authorization", &format!("Bearer {tok}"));
+        }
+        let resp = match r.set("Content-Type", "application/json").send_string(raw_body) {
+            Ok(ok) => ok,
+            Err(ureq::Error::Status(_, err_resp)) => err_resp,
+            Err(e) => panic!("{method} {path} transport error: {e}"),
+        };
+        let status = resp.status();
+        let mut bytes = Vec::new();
+        let _ = resp.into_reader().read_to_end(&mut bytes);
+        (status, String::from_utf8_lossy(&bytes).to_string())
+    }
+
     fn json_req(&mut self, method: &str, path: &str, xhr: bool, body: Option<Value>) -> (u16, Value) {
         let (st, txt, _, _) = self.req(method, path, xhr, None, body);
         let v = serde_json::from_str(&txt).unwrap_or_else(|_| json!({"raw": txt}));
@@ -214,7 +275,7 @@ fn full_gateway_http_e2e() {
     let cfg = Config {
         db_path: db_tmp.as_str().to_string(),
         bind_addr: "127.0.0.1:0".into(),
-        metrics_token: None,
+        ..Default::default()
     };
     let state = AppState::new(db, cfg, Arc::new(delivery::RealChannelSender));
     let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind server"));
@@ -635,8 +696,202 @@ fn full_gateway_http_e2e() {
 
     // Verify webhook received both down and recovered
     let hook_bodies = hook.received.lock().unwrap().clone();
-    assert!(hook_bodies.iter().any(|(_, b)| b.contains("down")));
-    assert!(hook_bodies.iter().any(|(_, b)| b.contains("recovered")));
+    assert!(hook_bodies.iter().any(|(_, b, _)| b.contains("down")));
+    assert!(hook_bodies.iter().any(|(_, b, _)| b.contains("recovered")));
+
+    // 5.5 v0.3.0: 400 invalid JSON, 413 >2MB, POST /push/<token> + query precedence,
+    // webhook custom headers + HMAC signature, draft preview, log q search,
+    // maintenance mode drop/defer + release, active sessions, 409 ref integrity, config export/import
+    assert_eq!(cli.raw_req("POST", "/api/templates", true, None, "{bad-json").0, 400);
+    assert_eq!(cli.raw_req("POST", &format!("/push/{tok_main}"), false, None, "{bad-json").0, 400);
+    let big_body = format!("{{\"x\":\"{}\"}}", "a".repeat(2 * 1024 * 1024 + 128));
+    assert_eq!(cli.raw_req("POST", "/api/templates", true, None, &big_body).0, 413);
+
+    // Draft preview (no DB write)
+    let (st, pv) = cli.json_req(
+        "POST",
+        "/api/templates/preview",
+        true,
+        Some(json!({
+            "format": "markdown",
+            "title_tpl": "Pre:{{host}}",
+            "body_tpl": "**{{msg}}**",
+            "sample_vars": {"host": "pi", "msg": "hi"}
+        })),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(pv["title"], "Pre:pi");
+    assert_eq!(pv["body"], "**hi**");
+
+    // Webhook custom headers + X-Hummingbird-Signature verification
+    let ch_sig = cli
+        .json_req(
+            "POST",
+            "/api/channels",
+            true,
+            Some(json!({
+                "type": "webhook",
+                "name": "hook-sig",
+                "config": {
+                    "url": hook.url("/signed"),
+                    "secret": "e2e-wh-sec",
+                    "headers": {"Authorization": "Bearer e2e-tok", "X-Env": "staging"}
+                }
+            })),
+        )
+        .1["id"]
+        .as_i64()
+        .unwrap();
+    let tok_sig = cli
+        .json_req(
+            "POST",
+            "/api/tasks",
+            true,
+            Some(json!({
+                "name": "sig-task",
+                "bindings": [
+                    {"template_id": tpl_alert, "channel_ids": [ch_sig]},
+                    {"template_id": tpl_hb, "channel_ids": [ch_sig]}
+                ]
+            })),
+        )
+        .1["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Query template=hb overrides body template=alert
+    let (st, qres, _, _) = cli.req(
+        "POST",
+        "/api/push?template=hb&dedup_key=qd1",
+        false,
+        Some(&tok_sig),
+        Some(json!({"template": "alert", "heartbeat": "sig-check", "status": "ok"})),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(serde_json::from_str::<Value>(&qres).unwrap()["results"][0]["template"], "hb");
+    // Symmetric POST /push/<token>?template=alert
+    let (st, pres, _, _) = cli.req(
+        "POST",
+        &format!("/push/{tok_sig}?template=alert"),
+        false,
+        None,
+        Some(json!({"alerts": [], "status": "firing", "msg": "path-direct-xyz"})),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(serde_json::from_str::<Value>(&pres).unwrap()["results"][0]["status"], "ok");
+    let signed_req = hook
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(p, b, _)| p == "/signed" && b.contains("path-direct-xyz"))
+        .cloned()
+        .expect("signed webhook request received");
+    assert_eq!(signed_req.2.get("x-env").map(String::as_str), Some("staging"));
+    assert_eq!(signed_req.2.get("authorization").map(String::as_str), Some("Bearer e2e-tok"));
+    let expected_sig = format!("sha256={}", hummingbird::channels::hmac_sha256_hex("e2e-wh-sec", &signed_req.1));
+    assert_eq!(
+        signed_req.2.get("x-hummingbird-signature").map(String::as_str),
+        Some(expected_sig.as_str())
+    );
+
+    // Log keyword search ?q=
+    let (st, qlogs) = cli.json_req("GET", "/api/messages?q=path-direct-xyz", false, None);
+    assert_eq!(st, 200);
+    assert_eq!(qlogs["total"], 1);
+
+    // Reference integrity 409 on deleting referenced channel & unbinding/deleting hb-referenced template
+    assert_eq!(cli.json_req("DELETE", &format!("/api/channels/{ch_ok}"), true, None).0, 409);
+    assert_eq!(cli.json_req("DELETE", &format!("/api/templates/{tpl_hb}"), true, None).0, 409);
+    assert_eq!(
+        cli.json_req(
+            "PUT",
+            &format!("/api/tasks/{main_task_id}"),
+            true,
+            Some(json!({"bindings": [{"template_id": tpl_alert, "channel_ids": [ch_ok]}]})),
+        )
+        .0,
+        409
+    );
+
+    // Maintenance mode drop & defer -> turn off releases queue
+    assert_eq!(
+        cli.json_req("PUT", "/api/settings", true, Some(json!({"maintenance_mode": "drop"}))).0,
+        200
+    );
+    let (_, md, _, _) = cli.req(
+        "POST",
+        &format!("/push/{tok_sig}?template=alert"),
+        false,
+        None,
+        Some(json!({"alerts": [], "status": "firing", "msg": "dropped"})),
+    );
+    assert_eq!(serde_json::from_str::<Value>(&md).unwrap()["results"][0]["status"], "silenced");
+    assert_eq!(
+        cli.json_req(
+            "PUT",
+            "/api/settings",
+            true,
+            Some(json!({"maintenance_mode": "defer", "maintenance_until": "2030-01-01 00:00:00"})),
+        )
+        .0,
+        200
+    );
+    let (_, mdef, _, _) = cli.req(
+        "POST",
+        &format!("/push/{tok_sig}?template=alert"),
+        false,
+        None,
+        Some(json!({"alerts": [], "status": "firing", "msg": "maint-deferred-1"})),
+    );
+    assert_eq!(serde_json::from_str::<Value>(&mdef).unwrap()["results"][0]["status"], "deferred");
+    assert_eq!(
+        cli.json_req("PUT", "/api/settings", true, Some(json!({"maintenance_mode": "off", "maintenance_until": ""}))).0,
+        200
+    );
+    let maint_wait = Instant::now();
+    loop {
+        if cli.json_req("GET", "/api/messages?q=maint-deferred-1", false, None).1["total"] == 1 {
+            break;
+        }
+        assert!(maint_wait.elapsed() < Duration::from_secs(5), "maintenance deferred row never flushed");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Active sessions: login second client, list, block self-revoke (400), revoke other -> 401
+    let mut cli2 = Client::new(format!("http://{srv_addr}"));
+    assert_eq!(
+        cli2.json_req(
+            "POST",
+            "/api/auth/login",
+            false,
+            Some(json!({"username": "admin", "password": "NewPassword123!"})),
+        )
+        .0,
+        200
+    );
+    let (st, sres) = cli.json_req("GET", "/api/auth/sessions", false, None);
+    assert_eq!(st, 200);
+    let slist = sres["sessions"].as_array().unwrap();
+    assert_eq!(slist.len(), 2);
+    let cur_sid = slist.iter().find(|s| s["is_current"] == true).unwrap()["id"].as_i64().unwrap();
+    let other_sid = slist.iter().find(|s| s["is_current"] == false).unwrap()["id"].as_i64().unwrap();
+    assert_eq!(cli.json_req("DELETE", &format!("/api/auth/sessions/{cur_sid}"), true, None).0, 400);
+    assert_eq!(cli.json_req("DELETE", &format!("/api/auth/sessions/{other_sid}"), true, None).0, 200);
+    assert_eq!(cli2.json_req("GET", "/api/auth/me", false, None).0, 401);
+
+    // Config JSON export (default masked + include_secrets=1)
+    let (st, exp_masked) = cli.json_req("GET", "/api/settings/export", false, None);
+    assert_eq!(st, 200);
+    assert!(!exp_masked.to_string().contains("e2e-wh-sec"));
+    assert!(!exp_masked.to_string().contains("e2e-tok"));
+    let (st, exp_full) = cli.json_req("GET", "/api/settings/export?include_secrets=1", false, None);
+    assert_eq!(st, 200);
+    assert!(exp_full.to_string().contains("e2e-wh-sec"));
+    // Import back in skip mode succeeds idempotently
+    let (st, imp_res) = cli.json_req("POST", "/api/settings/import", true, Some(exp_full));
+    assert_eq!(st, 200);
+    assert_eq!(imp_res["skipped"]["channels"], 6);
 
     // 6. Settings validation & hot backup & /metrics
     assert_eq!(
@@ -656,7 +911,17 @@ fn full_gateway_http_e2e() {
 
     let (st, _, backup_bytes, _) = cli.req("GET", "/api/settings/backup", false, None, None);
     assert_eq!(st, 200);
+    assert!(!backup_bytes.is_empty());
     assert!(backup_bytes.starts_with(b"SQLite format 3\0"));
+    // Also confirm Content-Length header on streaming backup directly via ureq
+    let b_resp = ureq::get(&format!("http://{srv_addr}/api/settings/backup"))
+        .set("Cookie", cli.cookie.as_deref().unwrap())
+        .call()
+        .unwrap();
+    let cl: usize = b_resp.header("Content-Length").expect("streaming backup Content-Length").parse().unwrap();
+    let mut b2 = Vec::new();
+    b_resp.into_reader().read_to_end(&mut b2).unwrap();
+    assert_eq!(b2.len(), cl);
     let verify_path = TempDbPath::new("backup-verify");
     std::fs::write(&verify_path.0, &backup_bytes).unwrap();
     let vconn = rusqlite::Connection::open(verify_path.as_str()).unwrap();
@@ -680,5 +945,91 @@ fn full_gateway_http_e2e() {
     server.unblock();
     srv_thread.join().expect("server thread exited cleanly");
     assert!(sd_start.elapsed() < Duration::from_secs(2));
+    hook.stop();
+}
+
+#[test]
+fn concurrency_cap_returns_503_without_spawning() {
+    let hook = MockHook::start();
+    let db_tmp = TempDbPath::new("conc");
+    let db = db::init(db_tmp.as_str());
+    let cfg = Config {
+        db_path: db_tmp.as_str().to_string(),
+        bind_addr: "127.0.0.1:0".into(),
+        max_concurrency: 1,
+        ..Default::default()
+    };
+    let state = AppState::new(db, cfg, Arc::new(delivery::RealChannelSender));
+    let ch_id = state.db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO channels (user_id, type, name, config_json, enabled) VALUES (1, 'webhook', 'h', ?1, 1)",
+            [json!({"url": hook.url("/hold")}).to_string()],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    });
+    let tpl_id = state.db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO templates (user_id, name, title_tpl, body_tpl, variables_json) VALUES (1, 't', 'T', 'B', '[]')",
+            [],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    });
+    let tok = hummingbird::task::create(
+        &state.db,
+        "hold-task",
+        &[hummingbird::task::BindingInput {
+            template_id: tpl_id,
+            channel_ids: vec![ch_id],
+            fallback_channel_ids: vec![],
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+
+    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind server"));
+    let srv_addr = server.server_addr().to_ip().unwrap().to_string();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let srv_bg = Arc::clone(&server);
+    let st_bg = Arc::clone(&state);
+    let sd_bg = Arc::clone(&shutdown);
+    let srv_thread = thread::spawn(move || {
+        serve_listener(srv_bg, st_bg, sd_bg, Duration::from_secs(5));
+    });
+
+    // Request 1 occupies the single slot and blocks in /hold
+    let base = format!("http://{srv_addr}");
+    let tok_c = tok.clone();
+    let req1 = thread::spawn(move || {
+        let mut c = Client::new(base);
+        c.req("POST", &format!("/push/{tok_c}"), false, None, Some(json!({}))).0
+    });
+    {
+        let (lock, cvar) = &*hook.hold_started;
+        let mut started = lock.lock().unwrap();
+        while !*started {
+            started = cvar.wait(started).unwrap();
+        }
+    }
+    // Request 2 hits max_concurrency=1 and gets 503 immediately
+    let mut cli2 = Client::new(format!("http://{srv_addr}"));
+    let (st2, _) = cli2.json_req("GET", "/api/health", false, None);
+    assert_eq!(st2, 503);
+
+    // Release request 1
+    {
+        let (lock, cvar) = &*hook.hold_release;
+        let mut rel = lock.lock().unwrap();
+        *rel = true;
+        cvar.notify_all();
+    }
+    assert_eq!(req1.join().unwrap(), 200);
+
+    shutdown.store(true, Ordering::SeqCst);
+    state.scheduler.stop();
+    server.unblock();
+    srv_thread.join().unwrap();
     hook.stop();
 }

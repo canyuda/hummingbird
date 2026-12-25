@@ -8,7 +8,7 @@
 [![CI](https://github.com/canyuda/hummingbird/actions/workflows/build.yml/badge.svg)](https://github.com/canyuda/hummingbird/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Idle RSS](https://img.shields.io/badge/idle%20RSS-7.5_MB-2ea44f)
-![Single Binary](https://img.shields.io/badge/single%20binary-4.1_MB-blue)
+![Single Binary](https://img.shields.io/badge/single%20binary-4.2_MB-blue)
 
 [中文](README.md) · **English**
 
@@ -16,7 +16,7 @@
 
 ---
 
-Hummingbird is a self-hosted notification gateway: a **4.1 MB** (Windows x64 measured; macOS arm64 baseline 3.0 MB) single binary (Web console embedded) that idles around **7.5 MB** RSS (budget `< 16 MB`) and runs comfortably on tiny boxes like a Raspberry Pi 3B+ (1 GB). Your scripts, cron jobs and monitors call one HTTP endpoint — `minijinja` templating, alert noise control, dead-man's-switch Heartbeats, 13-channel fan-out (with Markdown / SMTP / rate limiting / fallback), proxying, queue management and logging are all handled for you.
+Hummingbird is a self-hosted notification gateway: a **4.2 MB** (Windows x64 `v0.3.0` measured; macOS arm64 baseline 3.0 MB) single binary (Web console embedded) that idles around **7.5 MB** RSS (budget `< 16 MB`) and runs comfortably on tiny boxes like a Raspberry Pi 3B+ (1 GB). Your scripts, cron jobs and monitors call one HTTP endpoint — `minijinja` templating, alert noise control, global maintenance mode, dead-man's-switch Heartbeats, 13-channel fan-out (with Markdown / SMTP HTML / webhook HMAC signing & custom headers / rate limiting / fallback), proxying, queue management and log search are all handled for you.
 
 ## 📸 Screenshots
 
@@ -39,22 +39,23 @@ Hummingbird is a self-hosted notification gateway: a **4.1 MB** (Windows x64 mea
 ## ✨ Why Hummingbird
 
 - 🧠 **Tiny memory footprint** — pure synchronous Rust stack (`tiny_http` + `ureq` + `rusqlite` + `minijinja` + sync `lettre`), at most **1** Condvar timer thread, zero `tokio`/async runtime
-- 📦 **4.1 MB single binary** — the frontend build is embedded; deploy by copying one file
-- 🍓 **Built for small devices** — verified on a Raspberry Pi 3B+ (1 GB), single-file SQLite storage with online `VACUUM INTO` hot backup
+- 📦 **4.2 MB single binary** — the frontend build is embedded; deploy by copying one file
+- 🍓 **Built for small devices** — verified on a Raspberry Pi 3B+ (1 GB), single-file SQLite storage with streaming online `VACUUM INTO` hot backup and JSON config export/import
 
 | Metric | Target | Measured |
 |---|---|---|
 | Idle RSS | < 16 MB | **7.5 MB** (macOS arm64 baseline) |
-| Binary size (frontend embedded) | < 20 MB (~7 MB practical target) | **4.14 MB** (Windows x64 release) |
-| Unit tests | — | **62/62** passed (0 warnings) |
-| Cross-platform HTTP E2E | — | `tests/http_e2e.rs` passed |
+| Binary size (frontend embedded) | < 20 MB (~7 MB practical target) | **4.24 MB** (Windows x64 `v0.3.0` release) |
+| Unit tests | — | **76/76** passed (0 warnings) |
+| Cross-platform HTTP E2E | — | **`tests/http_e2e.rs` 2/2** passed (incl. `503` concurrency cap) |
 
 ## 📮 Supported Channels (13)
 
 DingTalk Bot · WeCom Bot · WeCom App (delivers straight into WeChat) · Feishu (Lark) Bot · Telegram · Bark · ntfy · generic webhook · Discord · Slack · PushPlus · ServerChan · SMTP Email (sync `lettre` + `rustls`)
 
-- Supports template `format` (`text` | `markdown`): Markdown-capable channels send native rich text; text-only channels gracefully degrade to readable plain text.
-- Each channel supports an optional HTTP/SOCKS proxy (e.g. Telegram via local [mihomo](https://github.com/MetaCubeX/mihomo)) and optional `rate_limit_per_min` token-bucket throttling (excess deliveries defer to the queue).
+- Supports template `format` (`text` | `markdown`): Markdown-capable channels send native rich text; text-only channels gracefully degrade to readable plain text; SMTP Markdown sends escaped safe-HTML `multipart/alternative` emails.
+- Generic `webhook` supports custom `headers` and `secret` (`X-Hummingbird-Signature: sha256=<hex>`); Bark / ntfy / Telegram support common optional advanced fields; secrets and sensitive header names are symmetrically masked and restored.
+- Each channel supports an optional HTTP/SOCKS proxy (e.g. Telegram via local [mihomo](https://github.com/MetaCubeX/mihomo)) and optional `rate_limit_per_min` token-bucket throttling (excess deliveries defer to the queue); deleting a channel referenced by any task primary/fallback binding returns `409`.
 - Bindings support optional `fallback_channel_ids`: backup channels are tried sequentially only when **all** primary channels terminally fail.
 
 ## 🚀 Quick Start
@@ -90,6 +91,11 @@ curl -X POST http://<host>:8080/api/push \
 
 # One-liner (GET), handy for cron / scripts
 curl "http://<host>:8080/push/<task-token>?template=inspection&host=pi&status=ok"
+
+# Direct raw JSON webhook (POST, no Bearer header; query template/dedup_key overrides body)
+curl -X POST "http://<host>:8080/push/<task-token>?template=alert&dedup_key=disk-1" \
+  -H "Content-Type: application/json" \
+  -d '{"status": "firing", "alerts": [{"labels": {"instance": "pi"}}]}'
 ```
 
 > **Task model & noise control**: a task = a token (1:1) plus "template → primary/fallback channel group" bindings. Callers cannot choose channels, minimizing blast radius. When `variables` is omitted on single or batch items, the raw JSON object is passed as template variables (Alertmanager/Grafana friendly). Supports `dedup_key` + `cooldown_secs` deduplication and cross-midnight `quiet_hours` (`drop`/`defer`; `drop` does not consume cooldown).
@@ -108,9 +114,11 @@ Configured per task in the web console (task form, editable any time): **retry c
 ## 💓 Heartbeats, Observability & Hot Backup
 
 - **Heartbeats (Dead Man's Switch)**: independent SHA-256 token endpoint `GET/POST /hb/<token>` bound to an existing task + template; sends `status="down"` once on timeout and `status="recovered"` on return ping.
-- **Full log details & replay**: `push_logs` stores `content_full` (legacy rows fall back to `content_brief`), exposed via `GET /api/messages/:id` and `POST /api/messages/:id/replay`.
-- **Prometheus metrics**: `GET /metrics` serves OpenMetrics text (never contains message bodies or secrets). Public read-only by default; set `HB_METRICS_TOKEN` to require `Authorization: Bearer`.
-- **Online hot backup**: download a consistent SQLite snapshot without stopping the server via Settings or `GET /api/settings/backup` (`VACUUM INTO`, temp file auto-cleaned).
+- **Global maintenance mode & draft preview**: `maintenance_mode` (`off`/`drop`/`defer`) with optional `maintenance_until` (switching back to `off` releases deferred items immediately); Templates page ships 3 alert presets and unsaved `POST /api/templates/preview`.
+- **Full log details, search & replay**: `push_logs` stores `content_full` (legacy rows fall back to `content_brief`), exposed via `GET /api/messages?task=&channel=&status=&q=&page=`, `GET /api/messages/:id` and `POST /api/messages/:id/replay`.
+- **Prometheus metrics & config portability**: `GET /metrics` serves OpenMetrics text (no message bodies or secrets); `GET /api/settings/export` (masked by default; `?include_secrets=1` opt-in) and atomic single-transaction `POST /api/settings/import` enable migration.
+- **Streaming online hot backup**: download a consistent SQLite snapshot without stopping the server via Settings or `GET /api/settings/backup` (`VACUUM INTO`, streamed with `Content-Length`, temp file auto-cleaned).
+- **Hardened ingress & active sessions**: returns `413` over 2 MB, `400` on invalid JSON for `/api/*` and `POST /push/*`, and `503` at `HB_MAX_CONCURRENCY`; Settings lists and revokes active sessions (self-revoke blocked with `400`).
 - **Graceful shutdown**: on `SIGINT`/`SIGTERM`, stops accepting new requests, wakes and joins the timer thread, and drains in-flight deliveries.
 
 Two semantics to know:
@@ -125,6 +133,8 @@ Two semantics to know:
 | `HB_PORT` | `8080` | HTTP listen port (`0.0.0.0`) |
 | `HB_DB_PATH` | `./hummingbird.db` | SQLite database file path |
 | `HB_METRICS_TOKEN` | empty (public read-only) | When set, `GET /metrics` requires `Authorization: Bearer <token>` |
+| `HB_TRUST_PROXY` | `false` | Set `1`/`true` to read `X-Real-IP`/`X-Forwarded-For` first hop for lockout IP tracking |
+| `HB_MAX_CONCURRENCY` | `64` | Max in-flight requests; excess returns `503` on accept thread (`< 1` falls back to default) |
 
 ```bash
 HB_DB_PATH=/data/hb.db HB_PORT=9000 ./hummingbird   # run in foreground
@@ -227,7 +237,7 @@ hummingbird/
 
 ## 📚 Documentation (Chinese)
 
-- [Design document](docs/自研消息网关设计文档.md) (v0.12)
+- [Design document](docs/自研消息网关设计文档.md) (v0.13)
 - [Deployment guide](docs/自研消息网关部署指南.md)
 - [Runtime defaults & autostart](docs/自研消息网关运行时默认与自启动.md)
 

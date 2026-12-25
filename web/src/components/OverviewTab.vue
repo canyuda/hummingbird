@@ -47,6 +47,7 @@ const donutSegs = computed(() => {
     <div class="stat"><span class="muted">今日失败</span><b style="color:var(--danger)">{{ overview.today_failed ?? '—' }}</b></div>
     <div class="stat"><span class="muted">渠道数</span><b>{{ overview.channels ?? '—' }}</b></div>
     <div class="stat"><span class="muted">任务数</span><b>{{ overview.tasks ?? '—' }}</b></div>
+    <div class="stat"><span class="muted">失联告警</span><b :style="{ color: overview.heartbeats_down > 0 ? 'var(--danger)' : 'var(--ok)' }">{{ overview.heartbeats_down ?? 0 }} / {{ overview.heartbeats_total ?? 0 }}</b></div>
     <div class="stat" v-if="overview.pending_retries"><span class="muted">待处理队列</span><b style="color:var(--theme)">{{ overview.pending_retries }}</b></div>
   </div>
 

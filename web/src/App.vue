@@ -1,6 +1,6 @@
 <!-- 蜂鸟管理台：外壳、会话/CSRF 请求封装与页面切换（纯 JS Vue3，无 router/pinia） -->
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import OverviewTab from './components/OverviewTab.vue'
 import ChannelsTab from './components/ChannelsTab.vue'
 import TemplatesTab from './components/TemplatesTab.vue'
@@ -13,7 +13,10 @@ import SettingsTab from './components/SettingsTab.vue'
 const me = ref(undefined)
 const tab = ref('overview')
 const toast = ref('')
-const settings = reactive({ site_title: '', site_slogan: '', site_icon: '', theme_color: '', log_retention_days: '90' })
+const settings = reactive({
+  site_title: '', site_slogan: '', site_icon: '', theme_color: '',
+  log_retention_days: '90', maintenance_mode: 'off', maintenance_until: '',
+})
 
 const overview = ref({})
 const channels = ref([])
@@ -22,7 +25,22 @@ const tasks = ref([])
 const heartbeats = ref([])
 const queue = ref([])
 const logs = ref([])
-const logFilter = reactive({ status: '', task: '' })
+const logTotal = ref(0)
+const logFilter = reactive({ status: '', task: '', channel: '', q: '', page: 1 })
+
+const isMaintenanceActive = computed(() => {
+  if (!settings.maintenance_mode || settings.maintenance_mode === 'off') return false
+  if (!settings.maintenance_until) return true
+  const untilMs = Date.parse(settings.maintenance_until.replace(' ', 'T') + 'Z')
+  return Number.isNaN(untilMs) ? true : untilMs > Date.now()
+})
+const disableMaintenance = async () => {
+  try {
+    await api('PUT', '/api/settings', { maintenance_mode: 'off', maintenance_until: '' })
+    await Promise.all([loadSettings(), loadQueue(), loadOverview()])
+    notify('维护模式已关闭，延后队列正在唤醒投递')
+  } catch (e) { notify('关闭失败：' + e.message) }
+}
 
 const confirmState = reactive({ show: false, title: '', message: '', onOk: null })
 const notify = (msg) => { toast.value = msg; setTimeout(() => (toast.value = ''), 2800) }
@@ -83,7 +101,13 @@ const loadLogs = () => {
   const q = new URLSearchParams()
   if (logFilter.status) q.set('status', logFilter.status)
   if (logFilter.task) q.set('task', logFilter.task)
-  return api('GET', '/api/messages' + (q.toString() ? '?' + q : '')).then((r) => (logs.value = r.messages))
+  if (logFilter.channel) q.set('channel', logFilter.channel)
+  if (logFilter.q && logFilter.q.trim()) q.set('q', logFilter.q.trim())
+  q.set('page', String(logFilter.page || 1))
+  return api('GET', '/api/messages?' + q).then((r) => {
+    logs.value = r.messages || []
+    logTotal.value = r.total ?? 0
+  })
 }
 const loadSettings = async () => {
   const r = await api('GET', '/api/settings')
@@ -160,14 +184,20 @@ onMounted(async () => {
     </aside>
 
     <main class="main">
+      <div v-if="isMaintenanceActive" class="maint-banner">
+        <span>
+          ⚠️ 当前处于全局维护模式（<strong>{{ settings.maintenance_mode === 'drop' ? '丢弃推送 drop' : '延后投递 defer' }}</strong>）<span v-if="settings.maintenance_until">，预计至 {{ settings.maintenance_until }} UTC</span>
+        </span>
+        <button class="ghost" style="background:#fff;border-color:#f59e0b;color:#92400e;padding:4px 12px" @click="disableMaintenance">关闭维护模式</button>
+      </div>
       <OverviewTab v-if="tab === 'overview'" :overview="overview" />
       <ChannelsTab v-else-if="tab === 'channels'" :channels="channels" :api="api" :notify="notify" :askConfirm="askConfirm" @refresh="loadChannels" />
       <TemplatesTab v-else-if="tab === 'templates'" :templates="templates" :api="api" :notify="notify" :askConfirm="askConfirm" @refresh="loadTemplates" />
       <TasksTab v-else-if="tab === 'tasks'" :tasks="tasks" :templates="templates" :channels="channels" :api="api" :notify="notify" :askConfirm="askConfirm" @refresh="loadTasks" />
       <HeartbeatsTab v-else-if="tab === 'heartbeats'" :heartbeats="heartbeats" :tasks="tasks" :api="api" :notify="notify" :askConfirm="askConfirm" @refresh="loadHeartbeats" />
       <QueueTab v-else-if="tab === 'queue'" :queue="queue" :api="api" :notify="notify" :askConfirm="askConfirm" @refresh="loadQueue" />
-      <LogsTab v-else-if="tab === 'logs'" :logs="logs" :logFilter="logFilter" :api="api" :notify="notify" @refresh="loadLogs" />
-      <SettingsTab v-else-if="tab === 'settings'" :settings="settings" :api="api" :notify="notify" @saved="loadSettings" />
+      <LogsTab v-else-if="tab === 'logs'" :logs="logs" :tasks="tasks" :channels="channels" :logTotal="logTotal" :logFilter="logFilter" :api="api" :notify="notify" @refresh="loadLogs" />
+      <SettingsTab v-else-if="tab === 'settings'" :settings="settings" :api="api" :notify="notify" @saved="() => { loadSettings(); loadQueue(); loadOverview() }" @imported="loadAll" />
     </main>
   </div>
 

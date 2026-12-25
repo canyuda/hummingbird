@@ -23,6 +23,49 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_MESSAGES: usize = 20; // 单次批量上限（设计 §5）
+pub const MAINTENANCE_DEFERRED_ERR: &str = "maintenance deferred";
+
+enum MaintenanceAction {
+    Drop,
+    Defer { until_utc: String },
+}
+
+fn active_maintenance(db: &Db) -> Option<MaintenanceAction> {
+    let (mode, until) = db.with_conn(|conn| {
+        let mode: String = conn
+            .query_row("SELECT value FROM settings WHERE key = 'maintenance_mode'", [], |r| r.get(0))
+            .unwrap_or_else(|_| "off".into());
+        let until: String = conn
+            .query_row("SELECT value FROM settings WHERE key = 'maintenance_until'", [], |r| r.get(0))
+            .unwrap_or_default();
+        (mode, until)
+    });
+    let until_trimmed = until.trim();
+    let now = chrono::Utc::now();
+    let parsed_until = if until_trimmed.is_empty() {
+        None
+    } else {
+        chrono::NaiveDateTime::parse_from_str(until_trimmed, "%Y-%m-%d %H:%M:%S")
+            .ok()
+            .map(|dt| dt.and_utc())
+    };
+    if let Some(u) = parsed_until {
+        if u <= now {
+            return None;
+        }
+    }
+    match mode.as_str() {
+        "drop" => Some(MaintenanceAction::Drop),
+        "defer" => {
+            let until_utc = parsed_until
+                .unwrap_or_else(|| now + chrono::Duration::minutes(10))
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string();
+            Some(MaintenanceAction::Defer { until_utc })
+        }
+        _ => None,
+    }
+}
 
 struct SendItem {
     template_ref: String,
@@ -142,6 +185,49 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
                     "retries": 0,
                 }));
                 continue;
+            }
+        }
+
+        // 1.5) 全局维护模式（drop 不消耗去重冷却；defer 标记冷却并入队 deferred）
+        if let Some(maint) = active_maintenance(&state.db) {
+            match maint {
+                MaintenanceAction::Drop => {
+                    results.push(json!({
+                        "msg": msg_idx,
+                        "template": item.template_ref,
+                        "status": "silenced",
+                        "reason": "maintenance",
+                        "retries": 0,
+                    }));
+                    continue;
+                }
+                MaintenanceAction::Defer { until_utc } => {
+                    if let Some(ref dkey) = dedup_key_opt {
+                        state.dedup.mark(dkey, task.policy.cooldown_secs);
+                    }
+                    for cid in &binding.channel_ids {
+                        enqueue_deferred(
+                            state,
+                            task.id,
+                            binding.template_id,
+                            *cid,
+                            &msg,
+                            &until_utc,
+                            MAINTENANCE_DEFERRED_ERR,
+                            &task.retry,
+                        );
+                    }
+                    state.scheduler.wake();
+                    results.push(json!({
+                        "msg": msg_idx,
+                        "template": item.template_ref,
+                        "status": "deferred",
+                        "reason": "maintenance",
+                        "deferred_until": until_utc,
+                        "retries": 0,
+                    }));
+                    continue;
+                }
             }
         }
 
@@ -812,15 +898,22 @@ pub fn drain(state: &Arc<AppState>) {
 // 两个 HTTP 入口
 // ---------------------------------------------------------------------------
 
-pub fn api_push(state: &Arc<AppState>, ctx: &ReqCtx) -> Resp {
-    let Some(token) = ctx.bearer_token.clone() else {
-        return err(401, "Authorization: Bearer <task_token> required");
-    };
-    let Some(task) = task::auth_token(&state.db, &token) else {
-        return err(401, "invalid task token");
-    };
+fn parse_push_query_overrides(query: &str) -> (Option<String>, Option<String>) {
+    let mut tpl = None;
+    let mut dedup = None;
+    for (k, v) in form_urlencoded::parse(query.as_bytes()) {
+        if k == "template" && !v.is_empty() {
+            tpl = Some(v.into_owned());
+        } else if k == "dedup_key" && !v.is_empty() {
+            dedup = Some(v.into_owned());
+        }
+    }
+    (tpl, dedup)
+}
 
-    let items: Vec<SendItem> = if let Some(arr) = ctx.body["messages"].as_array() {
+fn parse_push_items(ctx: &ReqCtx) -> Vec<SendItem> {
+    let (q_template, q_dedup) = parse_push_query_overrides(&ctx.query);
+    if let Some(arr) = ctx.body["messages"].as_array() {
         arr.iter()
             .map(|m| SendItem {
                 template_ref: m["template"].as_str().unwrap_or_default().to_string(),
@@ -837,24 +930,53 @@ pub fn api_push(state: &Arc<AppState>, ctx: &ReqCtx) -> Resp {
             .collect()
     } else {
         // 单发时若未传 variables，直接把整个 JSON body 作为模板变量上下文（兼容 Alertmanager/Grafana）
+        // URL query 的 template/dedup_key 优先覆盖 body 同名字段，防第三方原始 JSON 冲突
         let variables = match ctx.body.get("variables") {
             Some(v) => v.clone(),
             None if ctx.body.is_object() => ctx.body.clone(),
             None => json!({}),
         };
         vec![SendItem {
-            template_ref: ctx.body["template"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_default(),
+            template_ref: q_template.unwrap_or_else(|| {
+                ctx.body["template"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_default()
+            }),
             variables,
-            dedup_key: ctx
-                .body
-                .get("dedup_key")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            dedup_key: q_dedup.or_else(|| {
+                ctx.body
+                    .get("dedup_key")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            }),
         }]
+    }
+}
+
+pub fn api_push(state: &Arc<AppState>, ctx: &ReqCtx) -> Resp {
+    let Some(token) = ctx.bearer_token.clone() else {
+        return err(401, "Authorization: Bearer <task_token> required");
     };
+    let Some(task) = task::auth_token(&state.db, &token) else {
+        return err(401, "invalid task token");
+    };
+    let items = parse_push_items(ctx);
+    do_push(state, &task, &items)
+}
+
+/// POST 路径令牌直连：/push/<token>?template=X&dedup_key=Y —— 兼容无法配 Bearer 头的第三方监控
+pub fn post_push_by_token(state: &Arc<AppState>, ctx: &ReqCtx) -> Resp {
+    let Some(token) = ctx.path.strip_prefix("/push/") else {
+        return err(404, "not found");
+    };
+    if token.is_empty() || token.contains('/') {
+        return err(400, "bad token path");
+    }
+    let Some(task) = task::auth_token(&state.db, token) else {
+        return err(401, "invalid task token");
+    };
+    let items = parse_push_items(ctx);
     do_push(state, &task, &items)
 }
 
@@ -909,7 +1031,7 @@ mod tests {
             crate::config::Config {
                 db_path,
                 bind_addr: String::new(),
-                metrics_token: None,
+                ..Default::default()
             },
             sender,
         );
@@ -1408,6 +1530,7 @@ mod tests {
             path: "/api/tasks/1/test".into(),
             query: String::new(),
             body: json!({}),
+            body_state: crate::http::BodyState::Json,
             ip: String::new(),
             user_agent: String::new(),
             session_token: None,
@@ -1508,5 +1631,158 @@ mod tests {
         let (_, r3, _) = do_push(&state, &task, &[item]);
         assert_eq!(r3["results"][0]["status"], "deduped");
         assert_eq!(sender.calls(), 1);
+    }
+
+    #[test]
+    fn query_overrides_body_and_post_push_by_token_works() {
+        let sender = Arc::new(FakeChannelSender::with_script(vec![
+            FakeChannelSender::ok(),
+            FakeChannelSender::ok(),
+        ]));
+        let (_tmp, state) = test_state(sender.clone());
+        let (_tpl1, cid, token) = seed_task_with_channel(&state, None, Some(json!({"cooldown_secs": 60})), true);
+        let tpl2 = state.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO templates (user_id, name, title_tpl, body_tpl, variables_json)
+                 VALUES (1, '监控', 'ALERT:{{host}}', 'BODY:{{host}}', '[]')",
+                [],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        });
+        task::update(
+            &state.db,
+            1,
+            task::TaskUpdate {
+                name: None,
+                enabled: None,
+                retry: None,
+                policy: None,
+                bindings: Some(vec![
+                    BindingInput { template_id: 1, channel_ids: vec![cid], fallback_channel_ids: vec![] },
+                    BindingInput { template_id: tpl2, channel_ids: vec![cid], fallback_channel_ids: vec![] },
+                ]),
+            },
+        )
+        .unwrap();
+
+        // body 写 template=巡检，query 写 template=监控 → 应命中「监控」
+        let ctx = ReqCtx {
+            method: "POST".into(),
+            path: "/api/push".into(),
+            query: "template=%E7%9B%91%E6%8E%A7&dedup_key=qk1".into(),
+            body: json!({"template": "巡检", "dedup_key": "bk1", "host": "web-1"}),
+            body_state: crate::http::BodyState::Json,
+            ip: String::new(),
+            user_agent: String::new(),
+            session_token: None,
+            bearer_token: Some(token.clone()),
+            has_xhr_header: false,
+        };
+        let (c1, r1, _) = api_push(&state, &ctx);
+        assert_eq!(c1, 200);
+        assert_eq!(r1["results"][0]["status"], "ok");
+        assert_eq!(r1["results"][0]["template"], "监控");
+
+        // 路径直连 POST /push/<token>?template=监控&dedup_key=qk1 → 命中去重冷却
+        let ctx_dup = ReqCtx {
+            method: "POST".into(),
+            path: format!("/push/{token}"),
+            query: "template=%E7%9B%91%E6%8E%A7&dedup_key=qk1".into(),
+            body: json!({"host": "web-1"}),
+            body_state: crate::http::BodyState::Json,
+            ip: String::new(),
+            user_agent: String::new(),
+            session_token: None,
+            bearer_token: None,
+            has_xhr_header: false,
+        };
+        let (c2, r2, _) = post_push_by_token(&state, &ctx_dup);
+        assert_eq!(c2, 200);
+        assert_eq!(r2["results"][0]["status"], "deduped");
+        assert_eq!(sender.calls(), 1);
+
+        // 更换 dedup_key 后通过 POST /push/<token> 正常发送
+        let ctx_ok = ReqCtx {
+            query: "template=%E7%9B%91%E6%8E%A7&dedup_key=qk2".into(),
+            ..ctx_dup
+        };
+        let (c3, r3, _) = post_push_by_token(&state, &ctx_ok);
+        assert_eq!(c3, 200);
+        assert_eq!(r3["results"][0]["status"], "ok");
+        assert_eq!(sender.calls(), 2);
+    }
+
+    #[test]
+    fn maintenance_drop_defer_and_turn_off_releases_queue() {
+        let sender = Arc::new(FakeChannelSender::with_script(vec![
+            FakeChannelSender::ok(),
+            FakeChannelSender::ok(),
+        ]));
+        let (_tmp, state) = test_state(sender.clone());
+        let (_tpl, _cid, token) = seed_task_with_channel(&state, None, Some(json!({"cooldown_secs": 60})), true);
+        let task = task::auth_token(&state.db, &token).unwrap();
+
+        let mk_settings = |v: Value| ReqCtx {
+            method: "PUT".into(),
+            path: "/api/settings".into(),
+            query: String::new(),
+            body: v,
+            body_state: crate::http::BodyState::Json,
+            ip: String::new(),
+            user_agent: String::new(),
+            session_token: None,
+            bearer_token: None,
+            has_xhr_header: true,
+        };
+
+        // 1) maintenance drop 不消耗去重冷却
+        assert_eq!(crate::api_admin::settings_put(&state, &mk_settings(json!({"maintenance_mode": "drop", "maintenance_until": ""}))).0, 200);
+        let (_, r1, _) = do_push(&state, &task, &[SendItem {
+            template_ref: "巡检".into(),
+            variables: json!({}),
+            dedup_key: Some("m-drop".into()),
+        }]);
+        assert_eq!(r1["results"][0]["status"], "silenced");
+        assert_eq!(r1["results"][0]["reason"], "maintenance");
+        assert_eq!(sender.calls(), 0);
+
+        // 2) 关闭维护后立刻重发同 dedup_key 应成功发送
+        assert_eq!(crate::api_admin::settings_put(&state, &mk_settings(json!({"maintenance_mode": "off"}))).0, 200);
+        let (_, r2, _) = do_push(&state, &task, &[SendItem {
+            template_ref: "巡检".into(),
+            variables: json!({}),
+            dedup_key: Some("m-drop".into()),
+        }]);
+        assert_eq!(r2["results"][0]["status"], "ok");
+        assert_eq!(sender.calls(), 1);
+
+        // 3) maintenance defer 写入 deferred 队列，切回 off 后立刻到期并被 drain 发送
+        assert_eq!(crate::api_admin::settings_put(&state, &mk_settings(json!({"maintenance_mode": "defer", "maintenance_until": "2030-01-01 00:00:00"}))).0, 200);
+        let (_, r3, _) = do_push(&state, &task, &[SendItem {
+            template_ref: "巡检".into(),
+            variables: json!({}),
+            dedup_key: Some("m-defer".into()),
+        }]);
+        assert_eq!(r3["results"][0]["status"], "deferred");
+        assert_eq!(r3["results"][0]["reason"], "maintenance");
+        assert_eq!(queue_count(&state), 1);
+
+        // 等待 do_push 触发的懒 drain 线程收口，避免与紧随的显式 drain(&state) 竞态
+        let wait_drain = std::time::Instant::now();
+        while state.drain_inflight.load(Ordering::SeqCst) {
+            assert!(wait_drain.elapsed() < Duration::from_secs(2), "lazy drain stuck");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(state.inflight.wait_idle(Duration::from_secs(2)));
+
+        assert_eq!(crate::api_admin::settings_put(&state, &mk_settings(json!({"maintenance_mode": "off"}))).0, 200);
+        drain(&state);
+        assert_eq!(queue_count(&state), 0);
+        assert_eq!(sender.calls(), 2);
+
+        // 4) maintenance_until 已过期视同 off
+        assert_eq!(crate::api_admin::settings_put(&state, &mk_settings(json!({"maintenance_mode": "drop", "maintenance_until": "2020-01-01 00:00:00"}))).0, 200);
+        assert!(active_maintenance(&state.db).is_none());
     }
 }

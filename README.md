@@ -8,7 +8,7 @@
 [![CI](https://github.com/canyuda/hummingbird/actions/workflows/build.yml/badge.svg)](https://github.com/canyuda/hummingbird/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Idle RSS](https://img.shields.io/badge/idle%20RSS-7.5_MB-2ea44f)
-![Single Binary](https://img.shields.io/badge/single%20binary-4.1_MB-blue)
+![Single Binary](https://img.shields.io/badge/single%20binary-4.2_MB-blue)
 
 **中文** · [English](README.en.md)
 
@@ -16,7 +16,7 @@
 
 ---
 
-蜂鸟是一个自托管的消息推送网关：一个 **4.1 MB**（Windows x64 实测；macOS arm64 基线 3.0 MB）的单文件二进制（Web 管理台已内嵌），常驻内存基线约 **7.5 MB**（目标 `< 16 MB`），在树莓派 3B+（1 GB 内存）这样的小设备上稳跑。脚本、定时任务、监控系统只管调一个 HTTP 接口，模板渲染（`minijinja`）、告警降噪、失联告警（Heartbeat）、13 渠道分发（含 Markdown / SMTP / 限频 / 主备降级）、代理、队列与日志都交给它。
+蜂鸟是一个自托管的消息推送网关：一个 **4.2 MB**（Windows x64 `v0.3.0` 实测；macOS arm64 基线 3.0 MB）的单文件二进制（Web 管理台已内嵌），常驻内存基线约 **7.5 MB**（目标 `< 16 MB`），在树莓派 3B+（1 GB 内存）这样的小设备上稳跑。脚本、定时任务、监控系统只管调一个 HTTP 接口，模板渲染（`minijinja`）、告警降噪、全局维护模式、失联告警（Heartbeat）、13 渠道分发（含 Markdown / SMTP HTML / Webhook HMAC 签名与自定义头 / 限频 / 主备降级）、代理、队列与日志检索都交给它。
 
 ## 📸 界面预览
 
@@ -39,22 +39,23 @@
 ## ✨ 为什么是蜂鸟
 
 - 🧠 **超低常驻内存** —— 纯同步 Rust 栈（`tiny_http` + `ureq` + `rusqlite` + `minijinja` + 同步 `lettre`），仅维护 **1 条** Condvar 单定时线程，零 `tokio`/async 运行时
-- 📦 **4.1 MB 单二进制** —— 前端构建产物直接内嵌，`scp` 一个文件即完成部署
-- 🍓 **为小设备而生** —— 树莓派 3B+（1 GB）实测可跑，SQLite 单文件存储，支持 `VACUUM INTO` 在线热备份
+- 📦 **4.2 MB 单二进制** —— 前端构建产物直接内嵌，`scp` 一个文件即完成部署
+- 🍓 **为小设备而生** —— 树莓派 3B+（1 GB）实测可跑，SQLite 单文件存储，支持 `VACUUM INTO` 文件流式在线热备份与配置 JSON 导入导出
 
 | 指标 | 目标 | 实测 |
 |---|---|---|
 | 常态空闲 RSS | < 16 MB | **7.5 MB**（macOS arm64 基线） |
-| 二进制体积（含内嵌前端） | < 20 MB（实务目标 ~7 MB） | **4.14 MB**（Windows x64 release） |
-| 单元测试 | — | **62/62** 通过（0 警告） |
-| 跨平台 HTTP 集成测试 | — | `tests/http_e2e.rs` 全链路通过 |
+| 二进制体积（含内嵌前端） | < 20 MB（实务目标 ~7 MB） | **4.24 MB**（Windows x64 `v0.3.0` release） |
+| 单元测试 | — | **76/76** 通过（0 警告） |
+| 跨平台 HTTP 集成测试 | — | **`tests/http_e2e.rs` 2/2** 通过（含并发 `503` 护栏） |
 
 ## 📮 支持的渠道（13 种）
 
 钉钉机器人 · 企微机器人 · 企微应用（直达微信）· 飞书机器人 · Telegram · Bark · ntfy · 通用 webhook · Discord · Slack · PushPlus · ServerChan · SMTP 邮件（纯同步 `lettre` + `rustls`）
 
-- 支持模板 `format`（`text` | `markdown`），原生支持渠道走富文本协议，不支持的渠道自动优雅降级为纯文本。
-- 每个渠道支持独立 HTTP/SOCKS 代理（如 Telegram 走本机 [mihomo](https://github.com/MetaCubeX/mihomo)）与可选 `rate_limit_per_min` 令牌桶限频（超额自动入队延迟投递）。
+- 支持模板 `format`（`text` | `markdown`），原生支持渠道走富文本协议，不支持的渠道自动优雅降级为纯文本；SMTP Markdown 输出转义安全 HTML `multipart/alternative` 邮件。
+- 通用 `webhook` 支持自定义 `headers` 与 `secret`（`X-Hummingbird-Signature: sha256=<hex>`），Bark / ntfy / Telegram 支持常用可选高级参数；敏感字段与敏感头名对称脱敏还原。
+- 每个渠道支持独立 HTTP/SOCKS 代理（如 Telegram 走本机 [mihomo](https://github.com/MetaCubeX/mihomo)）与可选 `rate_limit_per_min` 令牌桶限频（超额自动入队延迟投递）；被任务主/备渠道引用时拒绝删除（`409`）。
 - 支持绑定级 `fallback_channel_ids` 主备降级：仅当全部主渠道均终态失败时才依次触发备用渠道。
 
 ## 🚀 快速开始
@@ -90,6 +91,11 @@ curl -X POST http://<host>:8080/api/push \
 
 # 一行流（GET），适合 cron / 脚本
 curl "http://<host>:8080/push/<任务token>?template=巡检&host=pi&status=ok"
+
+# 监控系统直连原始 JSON（POST，免 Bearer 头；query 的 template/dedup_key 优先覆盖 body）
+curl -X POST "http://<host>:8080/push/<任务token>?template=告警&dedup_key=disk-1" \
+  -H "Content-Type: application/json" \
+  -d '{"status": "firing", "alerts": [{"labels": {"instance": "pi"}}]}'
 ```
 
 > **任务模型与降噪**：任务 = token（1:1）+ 若干"模板 → 主/备渠道组"绑定。调用方无法指定渠道，token 泄露时爆炸半径最小。v0.12 起单发省略 `variables` 时直接将原始 JSON body 作为模板变量上下文（兼容 Alertmanager/Grafana）；支持 `dedup_key` + `cooldown_secs` 去重冷却、跨午夜 `quiet_hours`（`drop`/`defer`；`drop` 不消耗去重冷却）。
@@ -108,9 +114,11 @@ curl "http://<host>:8080/push/<任务token>?template=巡检&host=pi&status=ok"
 ## 💓 失联告警、可观测与热备份
 
 - **失联告警（Heartbeat）**：独立 SHA-256 令牌上报端点 `GET/POST /hb/<token>`，绑定既有任务与模板；超时仅发送一次 `status="down"`，再次上报触发 `status="recovered"`。
-- **日志详情与一键重发**：`push_logs` 保存完整正文 `content_full`（旧记录回退 `content_brief`），支持 `GET /api/messages/:id` 与 `POST /api/messages/:id/replay`。
-- **Prometheus 指标**：`GET /metrics` 输出 OpenMetrics 文本（不含消息正文与密钥），默认公开只读，配置 `HB_METRICS_TOKEN` 后校验 `Authorization: Bearer`。
-- **在线热备份**：管理台设置页或 `GET /api/settings/backup` 通过 `VACUUM INTO` 不停机导出一致性 SQLite 快照并自动清理临时文件。
+- **全局维护模式与草稿预览**：支持 `maintenance_mode`（`off`/`drop`/`defer`）与可选 `maintenance_until`（关闭即刻唤醒延后队列）；模板页支持 3 套告警预设与免保存 `POST /api/templates/preview`。
+- **日志详情、检索与一键重发**：`push_logs` 保存完整正文 `content_full`（旧记录回退 `content_brief`），支持 `GET /api/messages?task=&channel=&status=&q=&page=`、`GET /api/messages/:id` 与 `POST /api/messages/:id/replay`。
+- **Prometheus 指标与配置迁移**：`GET /metrics` 输出 OpenMetrics 文本（不含消息正文与密钥）；`GET /api/settings/export`（默认脱敏，`?include_secrets=1` 可选）与单事务原子 `POST /api/settings/import` 支持跨机迁移。
+- **流式在线热备份**：管理台设置页或 `GET /api/settings/backup` 通过 `VACUUM INTO` 文件句柄流式导出一致性 SQLite 快照（携带 `Content-Length`，自动清理临时文件）。
+- **接入层加固与活跃会话**：请求体超 2 MB 返回 `413`、`/api/*` 与 `POST /push/*` 非法 JSON 返回 `400`、`HB_MAX_CONCURRENCY` 达上限快返 `503`；设置页支持查看并远程注销活跃会话（禁自踢 `400`）。
 - **优雅退出**：捕获 `SIGINT`/`SIGTERM` 后停止接收新连接、唤醒并 `join` 定时线程、等待在途投递收口。
 
 两点语义须知：
@@ -125,6 +133,8 @@ curl "http://<host>:8080/push/<任务token>?template=巡检&host=pi&status=ok"
 | `HB_PORT` | `8080` | HTTP 监听端口（`0.0.0.0`） |
 | `HB_DB_PATH` | `./hummingbird.db` | SQLite 数据库文件路径 |
 | `HB_METRICS_TOKEN` | 空（公开只读） | 非空时 `GET /metrics` 校验 `Authorization: Bearer <token>` |
+| `HB_TRUST_PROXY` | `false` | 设为 `1`/`true` 时解析 `X-Real-IP`/`X-Forwarded-For` 首段用于防爆破 IP 计数 |
+| `HB_MAX_CONCURRENCY` | `64` | 在途请求并发上限，达到时在 accept 线程快返 `503`（`< 1` 回退默认） |
 
 ```bash
 HB_DB_PATH=/data/hb.db HB_PORT=9000 ./hummingbird   # 前台运行
@@ -227,7 +237,7 @@ hummingbird/
 
 ## 📚 更多文档
 
-- [设计文档](docs/自研消息网关设计文档.md)（v0.12）
+- [设计文档](docs/自研消息网关设计文档.md)（v0.13）
 - [部署指南](docs/自研消息网关部署指南.md)
 - [运行时默认与自启动](docs/自研消息网关运行时默认与自启动.md)
 

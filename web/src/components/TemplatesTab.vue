@@ -12,10 +12,63 @@ const emit = defineEmits(['refresh'])
 const showModal = ref(false)
 const tplForm = reactive({ id: null, name: '', format: 'text', title_tpl: '', body_tpl: '' })
 const tplVars = ref([])
+const showPreview = ref(false)
+const sampleVarsText = ref('{}')
+const previewResult = ref(null)
+const previewError = ref('')
+
+const PRESETS = [
+  {
+    label: 'Alertmanager',
+    name: 'Alertmanager 告警',
+    format: 'markdown',
+    title_tpl: '[{{ status }}] {{ commonLabels.alertname }}',
+    body_tpl: '{% for a in alerts %}- **{{ a.labels.severity }}** {{ a.labels.instance }}：{{ a.annotations.summary }}\n{% endfor %}',
+    variables: [],
+    sample: {
+      status: 'firing',
+      commonLabels: { alertname: 'HighCPU' },
+      alerts: [{ labels: { severity: 'critical', instance: 'pi-01' }, annotations: { summary: 'CPU > 90%' } }],
+    },
+  },
+  {
+    label: 'Grafana',
+    name: 'Grafana 告警',
+    format: 'markdown',
+    title_tpl: '[Grafana] {{ title }}',
+    body_tpl: '状态：**{{ state }}**\n{% for a in alerts %}- {{ a.labels.alertname }}：{{ a.annotations.description }}\n{% endfor %}',
+    variables: [],
+    sample: {
+      title: 'DiskSpaceLow',
+      state: 'alerting',
+      alerts: [{ labels: { alertname: 'DiskSpaceLow' }, annotations: { description: '/var 使用率 93%' } }],
+    },
+  },
+  {
+    label: 'Heartbeat',
+    name: '心跳失联告警',
+    format: 'markdown',
+    title_tpl: '[心跳 {{ status }}] {{ heartbeat }}',
+    body_tpl: '任务：**{{ heartbeat }}**\n状态：{{ status }}\n上次上报：{{ last_ping_at }}\n时间：{{ at }}',
+    variables: [{ key: 'heartbeat', desc: '心跳名称', default: 'nightly-backup' }],
+    sample: { heartbeat: 'nightly-backup', status: 'down', last_ping_at: '2026-12-25 00:00:00', at: '2026-12-25 01:05:00' },
+  },
+]
+
+const applyPreset = (p) => {
+  Object.assign(tplForm, { name: tplForm.id ? tplForm.name : p.name, format: p.format, title_tpl: p.title_tpl, body_tpl: p.body_tpl })
+  tplVars.value = p.variables.map((v) => ({ ...v }))
+  sampleVarsText.value = JSON.stringify(p.sample, null, 2)
+  previewResult.value = null
+  previewError.value = ''
+}
 
 const openNew = () => {
   Object.assign(tplForm, { id: null, name: '', format: 'text', title_tpl: '', body_tpl: '' })
   tplVars.value = []
+  sampleVarsText.value = '{}'
+  previewResult.value = null
+  previewError.value = ''
   showModal.value = true
 }
 const edit = (t) => {
@@ -24,9 +77,42 @@ const edit = (t) => {
     title_tpl: t.title_tpl, body_tpl: t.body_tpl,
   })
   tplVars.value = (t.variables || []).map((v) => ({ key: v.key || '', desc: v.desc || '', default: v.default ?? '' }))
+  sampleVarsText.value = '{}'
+  previewResult.value = null
+  previewError.value = ''
   showModal.value = true
 }
 const addVar = (key = '') => tplVars.value.push({ key, desc: '', default: '' })
+
+const runPreview = async () => {
+  previewError.value = ''
+  previewResult.value = null
+  let sample_vars = {}
+  try {
+    sample_vars = JSON.parse(sampleVarsText.value || '{}')
+  } catch (e) {
+    previewError.value = '示例 JSON 解析失败：' + e.message
+    return
+  }
+  const variables = tplVars.value
+    .map((v) => ({ key: v.key.trim(), desc: v.desc.trim(), default: v.default }))
+    .filter((v) => v.key)
+  try {
+    previewResult.value = await props.api('POST', '/api/templates/preview', {
+      format: tplForm.format,
+      title_tpl: tplForm.title_tpl,
+      body_tpl: tplForm.body_tpl,
+      variables,
+      sample_vars,
+    })
+  } catch (e) {
+    previewError.value = e.message
+  }
+}
+const openPreview = async () => {
+  showPreview.value = true
+  await runPreview()
+}
 
 const save = async () => {
   const variables = tplVars.value
@@ -49,7 +135,7 @@ const save = async () => {
 }
 const del = (t) => props.askConfirm(
   '删除模板',
-  `确定删除模板「${t.name}」？被任务绑定的模板会被服务端拒绝删除。`,
+  `确定删除模板「${t.name}」？被任务或心跳引用的模板会被服务端拒绝删除（409）。`,
   async () => {
     try { await props.api('DELETE', `/api/templates/${t.id}`); props.notify('已删除'); emit('refresh') }
     catch (e) { props.notify('删除失败：' + e.message) }
@@ -94,6 +180,12 @@ const del = (t) => props.askConfirm(
         <button class="modal-x" @click="showModal = false">✕</button>
       </div>
       <div class="modal-body">
+        <div class="row" style="margin-bottom:12px">
+          <span class="muted">一键预设：</span>
+          <button v-for="p in PRESETS" :key="p.label" class="ghost" style="padding:3px 10px;font-size:12px" @click="applyPreset(p)">
+            {{ p.label }}
+          </button>
+        </div>
         <div class="form-grid">
           <label class="field">名称 <input v-model="tplForm.name" placeholder="如：巡检报告" /></label>
           <label class="field">消息格式
@@ -124,8 +216,37 @@ const del = (t) => props.askConfirm(
         </div>
       </div>
       <div class="modal-foot">
+        <button class="ghost" style="margin-right:auto" @click="openPreview">草稿预览</button>
         <button class="ghost" @click="showModal = false">取消</button>
         <button @click="save">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <div v-if="showPreview" class="overlay" @click.self="showPreview = false">
+    <div class="modal wide">
+      <div class="modal-head">
+        <h3>模板草稿预览（不落库）</h3>
+        <button class="modal-x" @click="showPreview = false">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field">示例变量 JSON（sample_vars）
+          <textarea v-model="sampleVarsText" rows="5" style="font-family:monospace"></textarea>
+        </label>
+        <div style="margin:10px 0">
+          <button class="ghost" @click="runPreview">重新渲染</button>
+        </div>
+        <div v-if="previewError" class="hint" style="background:#fef2f2;border-color:#fecaca;color:var(--danger)">
+          {{ previewError }}
+        </div>
+        <div v-if="previewResult" style="margin-top:10px">
+          <div class="muted" style="margin-bottom:4px">渲染结果（{{ previewResult.format }}）</div>
+          <div style="font-weight:600;padding:8px 12px;background:var(--bg);border-radius:8px;margin-bottom:8px">{{ previewResult.title }}</div>
+          <pre style="margin:0;white-space:pre-wrap;word-break:break-word;background:var(--bg);padding:12px;border-radius:8px;max-height:240px;overflow:auto">{{ previewResult.body }}</pre>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button @click="showPreview = false">关闭</button>
       </div>
     </div>
   </div>

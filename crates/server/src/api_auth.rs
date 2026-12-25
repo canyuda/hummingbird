@@ -124,6 +124,77 @@ pub fn me(_state: &AppState, session: &Session) -> Resp {
     )
 }
 
+/// 列出当前用户有效会话（复用 sessions 表与 rowid，绝不暴露 token_hash）
+pub fn sessions_list(state: &AppState, session: &Session, ctx: &ReqCtx) -> Resp {
+    let cur_hash = auth::sha256_hex(ctx.session_token.as_deref().unwrap_or(""));
+    let rows = state.db.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT rowid, ip, user_agent, expires_at, token_hash
+                 FROM sessions
+                 WHERE user_id = ?1 AND expires_at > datetime('now')
+                 ORDER BY rowid DESC",
+            )
+            .expect("query sessions");
+        stmt.query_map(params![session.user_id], |r| {
+            let hash: String = r.get(4)?;
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "ip": r.get::<_, String>(1)?,
+                "user_agent": r.get::<_, String>(2)?,
+                "expires_at": r.get::<_, String>(3)?,
+                "is_current": !cur_hash.is_empty() && hash == cur_hash,
+            }))
+        })
+        .expect("map sessions")
+        .flatten()
+        .collect::<Vec<_>>()
+    });
+    (200, json!({"sessions": rows}), None)
+}
+
+/// 踢出指定会话（禁踢当前会话 400，不存在或已过期 404）
+pub fn sessions_delete(state: &AppState, session: &Session, ctx: &ReqCtx, id: i64) -> Resp {
+    let cur_hash = auth::sha256_hex(ctx.session_token.as_deref().unwrap_or(""));
+    state
+        .db
+        .with_conn(|conn| {
+            let row_hash: Option<String> = conn
+                .query_row(
+                    "SELECT token_hash FROM sessions
+                     WHERE rowid = ?1 AND user_id = ?2 AND expires_at > datetime('now')",
+                    params![id, session.user_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            let Some(hash) = row_hash else {
+                return err(404, "session not found");
+            };
+            if !cur_hash.is_empty() && hash == cur_hash {
+                return err(400, "cannot revoke current session");
+            }
+            conn.execute(
+                "DELETE FROM sessions WHERE rowid = ?1 AND user_id = ?2",
+                params![id, session.user_id],
+            )
+            .expect("delete session by rowid");
+            (200, json!({"ok": true}), None)
+        })
+}
+
+/// 踢出除当前外的所有其他会话
+pub fn sessions_delete_others(state: &AppState, session: &Session, ctx: &ReqCtx) -> Resp {
+    let cur_hash = auth::sha256_hex(ctx.session_token.as_deref().unwrap_or(""));
+    let revoked = state.db.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2",
+            params![session.user_id, cur_hash],
+        )
+        .expect("delete other sessions")
+    });
+    (200, json!({"ok": true, "revoked": revoked}), None)
+}
+
 pub fn change_password(state: &AppState, session: &Session, ctx: &ReqCtx) -> Resp {
     let old = ctx.body["old_password"].as_str().unwrap_or_default();
     let new = ctx.body["new_password"].as_str().unwrap_or_default();
@@ -174,4 +245,91 @@ pub fn into_response(resp: Resp) -> Response<std::io::Cursor<Vec<u8>>> {
 
 pub fn err(status: u16, msg: &str) -> Resp {
     (status, json!({"error": msg}), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::TempDb;
+    use crate::delivery::test_support::FakeChannelSender;
+    use std::sync::Arc;
+
+    fn mk_ctx(token: Option<&str>, ip: &str, ua: &str) -> ReqCtx {
+        ReqCtx {
+            method: "GET".into(),
+            path: "/api/auth/sessions".into(),
+            query: String::new(),
+            body_state: crate::http::BodyState::Empty,
+            body: serde_json::Value::Null,
+            ip: ip.into(),
+            user_agent: ua.into(),
+            session_token: token.map(str::to_string),
+            bearer_token: None,
+            has_xhr_header: true,
+        }
+    }
+
+    #[test]
+    fn active_sessions_list_revoke_other_and_block_self_revoke() {
+        let tmp = TempDb::new("api-auth-sessions");
+        let db_path = tmp.db.with_conn(|c| c.path().unwrap_or("").to_string());
+        let state = AppState::new(
+            crate::db::init(&db_path),
+            crate::config::Config {
+                db_path,
+                bind_addr: String::new(),
+                ..Default::default()
+            },
+            Arc::new(FakeChannelSender::with_script(vec![])),
+        );
+        // 写入两条有效会话与一条过期会话
+        state.db.with_conn(|conn| {
+            for (tok, ip, ua, exp) in [
+                ("tok-a", "1.1.1.1", "BrowserA", "+7 days"),
+                ("tok-b", "2.2.2.2", "BrowserB", "+7 days"),
+                ("tok-old", "3.3.3.3", "Old", "-1 day"),
+            ] {
+                conn.execute(
+                    "INSERT INTO sessions (token_hash, user_id, expires_at, ip, user_agent)
+                     VALUES (?1, 1, datetime('now', ?2), ?3, ?4)",
+                    params![auth::sha256_hex(tok), exp, ip, ua],
+                )
+                .unwrap();
+            }
+        });
+        let ctx_a = mk_ctx(Some("tok-a"), "1.1.1.1", "BrowserA");
+        let sess_a = current_session(&state, &ctx_a.session_token).unwrap();
+
+        let (code, body, _) = sessions_list(&state, &sess_a, &ctx_a);
+        assert_eq!(code, 200);
+        let list = body["sessions"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(!body.to_string().contains("token_hash"));
+        let cur_id = list.iter().find(|s| s["is_current"] == true).unwrap()["id"].as_i64().unwrap();
+        let other_id = list.iter().find(|s| s["is_current"] == false).unwrap()["id"].as_i64().unwrap();
+
+        // 禁止踢当前会话
+        assert_eq!(sessions_delete(&state, &sess_a, &ctx_a, cur_id).0, 400);
+        assert_eq!(sessions_delete(&state, &sess_a, &ctx_a, 9999).0, 404);
+
+        // 踢出他端后 tok-b 立即失效
+        assert_eq!(sessions_delete(&state, &sess_a, &ctx_a, other_id).0, 200);
+        assert!(current_session(&state, &Some("tok-b".into())).is_none());
+        assert!(current_session(&state, &Some("tok-a".into())).is_some());
+
+        // 再插一条 tok-c 并踢出其他全部（同时清理此前已过期的 tok-old，共 2 条）
+        state.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO sessions (token_hash, user_id, expires_at, ip, user_agent)
+                 VALUES (?1, 1, datetime('now', '+7 days'), '4.4.4.4', 'BrowserC')",
+                params![auth::sha256_hex("tok-c")],
+            )
+            .unwrap();
+        });
+        let (oc, ob, _) = sessions_delete_others(&state, &sess_a, &ctx_a);
+        assert_eq!(oc, 200);
+        assert_eq!(ob["revoked"], 2);
+        assert!(current_session(&state, &Some("tok-c".into())).is_none());
+        assert!(current_session(&state, &Some("tok-a".into())).is_some());
+    }
 }

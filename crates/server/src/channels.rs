@@ -4,6 +4,7 @@
 
 use hmac::{Hmac, Mac};
 use lettre::message::header::ContentType;
+use lettre::message::MultiPart;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{Message, SmtpTransport, Transport};
 use serde_json::{json, Value};
@@ -101,11 +102,21 @@ fn secret_keys(channel_type: &str) -> &'static [&'static str] {
         "dingtalk_bot" | "wecom_app" | "feishu_bot" => &["secret"],
         "telegram" => &["bot_token"],
         "bark" => &["key"],
+        "ntfy" => &["token"],
+        "webhook" => &["secret"],
         "pushplus" => &["token"],
         "serverchan" => &["sendkey"],
         "smtp" => &["password"],
         _ => &[],
     }
+}
+
+/// 判定通用 webhook 自定义请求头名称是否敏感（不区分大小写）
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["auth", "token", "key", "secret", "cookie", "pass"]
+        .iter()
+        .any(|kw| lower.contains(kw))
 }
 
 /// 各渠道需要保留基础路径、将查询串脱敏为 "?***" 的 URL 字段
@@ -186,6 +197,18 @@ pub fn mask_config(channel_type: &str, config: &Value) -> Value {
                 obj.insert("proxy".to_string(), json!(format!("{scheme}***@{host_rest}")));
             }
         }
+        if channel_type == "webhook" {
+            if let Some(headers) = obj.get_mut("headers").and_then(Value::as_object_mut) {
+                let keys: Vec<String> = headers.keys().cloned().collect();
+                for k in keys {
+                    if is_sensitive_header_name(&k)
+                        && headers.get(&k).map(|v| !v.is_null()).unwrap_or(false)
+                    {
+                        headers.insert(k, json!("***"));
+                    }
+                }
+            }
+        }
     }
     masked
 }
@@ -251,6 +274,26 @@ pub fn restore_masked_config(channel_type: &str, new_config: &Value, old_config:
                     if let Some((os, _, oh)) = split_proxy_userinfo(old_p) {
                         if ns == os && nh == oh {
                             new_obj.insert("proxy".to_string(), json!(old_p));
+                        }
+                    }
+                }
+            }
+        }
+        if channel_type == "webhook" {
+            let old_headers = old_config.get("headers").and_then(Value::as_object);
+            if let Some(new_headers) = new_obj.get_mut("headers").and_then(Value::as_object_mut) {
+                let keys: Vec<String> = new_headers.keys().cloned().collect();
+                for k in keys {
+                    if is_sensitive_header_name(&k)
+                        && new_headers.get(&k).and_then(Value::as_str) == Some("***")
+                    {
+                        match old_headers.and_then(|oh| oh.get(&k)) {
+                            Some(v) if !v.is_null() => {
+                                new_headers.insert(k, v.clone());
+                            }
+                            _ => {
+                                new_headers.remove(&k);
+                            }
                         }
                     }
                 }
@@ -407,6 +450,130 @@ fn hmac_sha256_b64(key: &str, message: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
 }
 
+pub fn hmac_sha256_hex(key: &str, message: &str) -> String {
+    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).expect("hmac key");
+    mac.update(message.as_bytes());
+    mac.finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn dingtalk_signed_url(webhook: &str, secret: &str, ts: u64) -> String {
+    let sign = hmac_sha256_b64(secret, &format!("{ts}\n{secret}"));
+    let sep = if webhook.contains('?') { '&' } else { '?' };
+    format!("{webhook}{sep}timestamp={ts}&sign={}", urlencode(&sign))
+}
+
+fn wecom_token_cache_key(corpid: &str, secret: &str) -> String {
+    format!("{corpid}:{}", crate::auth::sha256_hex(secret))
+}
+
+/// 过滤 CRLF 注入字符与保留头，构造安全出站请求头列表
+fn sanitize_webhook_headers(raw: &Value) -> Vec<(String, String)> {
+    let Some(obj) = raw.get("headers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(obj.len());
+    for (k, v) in obj {
+        let key = k.trim();
+        if key.is_empty() || key.contains('\r') || key.contains('\n') {
+            continue;
+        }
+        let lower = key.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host" | "content-length" | "transfer-encoding" | "content-type"
+        ) {
+            continue;
+        }
+        let val = match v {
+            Value::String(s) => s.as_str(),
+            _ => continue,
+        };
+        if val.contains('\r') || val.contains('\n') {
+            continue;
+        }
+        out.push((key.to_string(), val.to_string()));
+    }
+    out
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 轻量零依赖 Markdown -> 安全 HTML（先完整转义 HTML 特殊字符，再映射基础排版）
+fn markdown_to_safe_html(title: &str, body: &str) -> String {
+    let mut html = String::with_capacity(title.len() + body.len() + 128);
+    html.push_str("<!doctype html><html><body style=\"font-family:sans-serif;line-height:1.6\">");
+    if !title.is_empty() {
+        html.push_str("<h3>");
+        html.push_str(&escape_html(title));
+        html.push_str("</h3>");
+    }
+    for line in body.lines() {
+        let escaped = escape_html(line);
+        // 简单行内 **bold** 与 `code`
+        let formatted = format_inline_md(&escaped);
+        if let Some(rest) = formatted.strip_prefix("### ") {
+            html.push_str("<h4>");
+            html.push_str(rest);
+            html.push_str("</h4>");
+        } else if let Some(rest) = formatted.strip_prefix("## ") {
+            html.push_str("<h3>");
+            html.push_str(rest);
+            html.push_str("</h3>");
+        } else if let Some(rest) = formatted.strip_prefix("# ") {
+            html.push_str("<h2>");
+            html.push_str(rest);
+            html.push_str("</h2>");
+        } else if let Some(rest) = formatted.strip_prefix("- ") {
+            html.push_str("<div>&bull; ");
+            html.push_str(rest);
+            html.push_str("</div>");
+        } else if formatted.is_empty() {
+            html.push_str("<br>");
+        } else {
+            html.push_str("<p style=\"margin:4px 0\">");
+            html.push_str(&formatted);
+            html.push_str("</p>");
+        }
+    }
+    html.push_str("</body></html>");
+    html
+}
+
+fn format_inline_md(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find("**") {
+        if let Some(end) = rest[pos + 2..].find("**") {
+            out.push_str(&rest[..pos]);
+            out.push_str("<strong>");
+            out.push_str(&rest[pos + 2..pos + 2 + end]);
+            out.push_str("</strong>");
+            rest = &rest[pos + 2 + end + 2..];
+            continue;
+        }
+        break;
+    }
+    out.push_str(rest);
+    out
+}
+
 // ---------------------------------------------------------------------------
 // 载荷组装（与网络发送分离，便于单测验证 Markdown 原生输出与纯文本优雅降级）
 // ---------------------------------------------------------------------------
@@ -464,8 +631,8 @@ fn feishu_payload(msg: &OutMessage) -> Value {
     }
 }
 
-fn telegram_payload(chat_id: &str, msg: &OutMessage) -> Value {
-    match msg.format {
+fn telegram_payload(raw: &Value, chat_id: &str, msg: &OutMessage) -> Value {
+    let mut payload = match msg.format {
         MessageFormat::Markdown => json!({
             "chat_id": chat_id,
             "text": format!("*{}*\n{}", msg.title, msg.body),
@@ -475,11 +642,30 @@ fn telegram_payload(chat_id: &str, msg: &OutMessage) -> Value {
             "chat_id": chat_id,
             "text": plain_text(msg),
         }),
+    };
+    if let Some(tid) = raw["message_thread_id"].as_i64() {
+        payload["message_thread_id"] = json!(tid);
     }
+    if let Some(silent) = raw["disable_notification"].as_bool() {
+        if silent {
+            payload["disable_notification"] = json!(true);
+        }
+    }
+    payload
 }
 
-fn ntfy_payload(topic: &str, msg: &OutMessage) -> Value {
-    match msg.format {
+fn bark_payload(raw: &Value, key: &str, msg: &OutMessage) -> Value {
+    let mut payload = json!({"device_key": key, "title": msg.title, "body": msg.body});
+    for field in ["group", "sound", "level", "icon", "url"] {
+        if let Some(v) = raw[field].as_str().filter(|s| !s.is_empty()) {
+            payload[field] = json!(v);
+        }
+    }
+    payload
+}
+
+fn ntfy_payload(raw: &Value, topic: &str, msg: &OutMessage) -> Value {
+    let mut payload = match msg.format {
         MessageFormat::Markdown => json!({
             "topic": topic,
             "title": msg.title,
@@ -491,7 +677,43 @@ fn ntfy_payload(topic: &str, msg: &OutMessage) -> Value {
             "title": msg.title,
             "message": msg.body,
         }),
+    };
+    if let Some(p) = raw.get("priority") {
+        if let Some(n) = p.as_i64().filter(|n| (1..=5).contains(n)) {
+            payload["priority"] = json!(n);
+        } else if let Some(s) = p.as_str().filter(|s| !s.is_empty()) {
+            if let Ok(n) = s.parse::<i64>() {
+                if (1..=5).contains(&n) {
+                    payload["priority"] = json!(n);
+                }
+            }
+        }
     }
+    if let Some(tags) = raw.get("tags") {
+        if let Some(arr) = tags.as_array() {
+            let list: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !list.is_empty() {
+                payload["tags"] = json!(list);
+            }
+        } else if let Some(s) = tags.as_str() {
+            let list: Vec<String> = s
+                .split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !list.is_empty() {
+                payload["tags"] = json!(list);
+            }
+        }
+    }
+    payload
 }
 
 // ---------------------------------------------------------------------------
@@ -501,12 +723,10 @@ fn ntfy_payload(topic: &str, msg: &OutMessage) -> Value {
 /// 钉钉群机器人：webhook + 可选加签（HMAC-SHA256）
 fn dingtalk_bot(cfg: &ProxylessConfig, msg: &OutMessage) -> Result<(), String> {
     let webhook = s(cfg, "webhook")?;
-    let mut url = webhook.clone();
-    if let Ok(secret) = s(cfg, "secret") {
-        let ts = now_ms();
-        let sign = hmac_sha256_b64(&secret, &format!("{ts}\n{secret}"));
-        url = format!("{webhook}&timestamp={ts}&sign={}", urlencode(&sign));
-    }
+    let url = match s(cfg, "secret") {
+        Ok(secret) => dingtalk_signed_url(&webhook, &secret, now_ms()),
+        Err(_) => webhook,
+    };
     post_json_checked(cfg, &url, dingtalk_payload(msg), |b| {
         b["errcode"].as_i64() == Some(0)
     })
@@ -542,14 +762,16 @@ fn wecom_app(cfg: &ProxylessConfig, msg: &OutMessage) -> Result<(), String> {
 fn wecom_access_token(cfg: &ProxylessConfig, corpid: &str, secret: &str) -> Result<String, String> {
     static TOKENS: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
     let tokens = TOKENS.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache_key = wecom_token_cache_key(corpid, secret);
 
-    if let Some((tok, until)) = tokens.lock().unwrap().get(corpid) {
+    if let Some((tok, until)) = tokens.lock().unwrap().get(&cache_key) {
         if Instant::now() < *until {
             return Ok(tok.clone());
         }
     }
+    // 企微官方接口参数名为 corpsecret（无下划线）
     let url = format!(
-        "https://qyapi.weixin.qq.com/cgi-bin/gettoken?corpid={corpid}&corp_secret={secret}"
+        "https://qyapi.weixin.qq.com/cgi-bin/gettoken?corpid={corpid}&corpsecret={secret}"
     );
     let body: Value = cfg
         .agent
@@ -566,7 +788,7 @@ fn wecom_access_token(cfg: &ProxylessConfig, corpid: &str, secret: &str) -> Resu
     tokens
         .lock()
         .unwrap()
-        .insert(corpid.to_string(), (tok.clone(), Instant::now() + Duration::from_secs(ttl)));
+        .insert(cache_key, (tok.clone(), Instant::now() + Duration::from_secs(ttl)));
     Ok(tok)
 }
 
@@ -592,12 +814,12 @@ fn telegram(cfg: &ProxylessConfig, msg: &OutMessage) -> Result<(), String> {
     post_json_checked(
         cfg,
         &format!("https://api.telegram.org/bot{bot_token}/sendMessage"),
-        telegram_payload(&chat_id, msg),
+        telegram_payload(cfg.raw, &chat_id, msg),
         |b| b["ok"].as_bool() == Some(true),
     )
 }
 
-/// Bark（iOS 推送）：纯文本协议（Markdown 直接降级可读文本）
+/// Bark（iOS 推送）：纯文本协议（Markdown 直接降级可读文本，支持可选 group/sound/level/icon/url）
 fn bark(cfg: &ProxylessConfig, msg: &OutMessage) -> Result<(), String> {
     let server = cfg.raw["server"]
         .as_str()
@@ -608,12 +830,12 @@ fn bark(cfg: &ProxylessConfig, msg: &OutMessage) -> Result<(), String> {
     post_json_checked(
         cfg,
         &format!("{server}/push"),
-        json!({"device_key": key, "title": msg.title, "body": msg.body}),
+        bark_payload(cfg.raw, &key, msg),
         |b| b["code"].as_i64() == Some(200),
     )
 }
 
-/// ntfy：server（默认官方）+ 主题名（支持 markdown: true）
+/// ntfy：server（默认官方）+ 主题名（支持 markdown: true、可选 token/priority/tags）
 fn ntfy(cfg: &ProxylessConfig, msg: &OutMessage) -> Result<(), String> {
     let server = cfg.raw["server"]
         .as_str()
@@ -621,23 +843,44 @@ fn ntfy(cfg: &ProxylessConfig, msg: &OutMessage) -> Result<(), String> {
         .trim_end_matches('/')
         .to_string();
     let topic = s(cfg, "topic")?;
-    post_json_checked(cfg, &server, ntfy_payload(&topic, msg), |b| b["id"].is_string())
+    let mut req = cfg.agent.post(&server);
+    if let Ok(token) = s(cfg, "token") {
+        req = req.set("Authorization", &format!("Bearer {token}"));
+    }
+    let resp = req
+        .send_json(ntfy_payload(cfg.raw, &topic, msg))
+        .map_err(|e| format!("http: {e}"))?;
+    let body: Value = resp
+        .into_json()
+        .map_err(|e| format!("bad response json: {e}"))?;
+    if body["id"].is_string() {
+        Ok(())
+    } else {
+        Err(format!("channel rejected: {body}"))
+    }
 }
 
-/// 通用 webhook：POST JSON 到任意 URL（附 format 字段供下游可选识别）
+/// 通用 webhook：POST JSON 到任意 URL，支持自定义 headers 与可选 HMAC-SHA256 签名
 fn webhook_channel(cfg: &ProxylessConfig, msg: &OutMessage) -> Result<(), String> {
     let url = s(cfg, "url")?;
-    post_json_checked(
-        cfg,
-        &url,
-        json!({
-            "title": msg.title,
-            "body": msg.body,
-            "format": msg.format.as_str(),
-            "timestamp": now_sec(),
-        }),
-        |_| true,
-    )
+    let payload_str = json!({
+        "title": msg.title,
+        "body": msg.body,
+        "format": msg.format.as_str(),
+        "timestamp": now_sec(),
+    })
+    .to_string();
+    let mut req = cfg.agent.post(&url).set("Content-Type", "application/json");
+    for (k, v) in sanitize_webhook_headers(cfg.raw) {
+        req = req.set(&k, &v);
+    }
+    if let Ok(secret) = s(cfg, "secret") {
+        let sig = hmac_sha256_hex(&secret, &payload_str);
+        req = req.set("X-Hummingbird-Signature", &format!("sha256={sig}"));
+    }
+    req.send_string(&payload_str)
+        .map_err(|e| format!("http: {e}"))?;
+    Ok(())
 }
 
 /// Discord Webhook（支持 Markdown；204 No Content 视为成功）
@@ -715,8 +958,7 @@ fn smtp_channel(config: &Value, msg: &OutMessage, timeout_ms: u64) -> Result<(),
         .map_err(|e| format!("invalid smtp from address: {e}"))?;
     let mut builder = Message::builder()
         .from(from_addr)
-        .subject(&msg.title)
-        .header(ContentType::TEXT_PLAIN);
+        .subject(&msg.title);
     let mut recipient_count = 0usize;
     for part in to_raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let to_addr = part
@@ -728,9 +970,17 @@ fn smtp_channel(config: &Value, msg: &OutMessage, timeout_ms: u64) -> Result<(),
     if recipient_count == 0 {
         return Err("missing config field: to".into());
     }
-    let email = builder
-        .body(msg.body.clone())
-        .map_err(|e| format!("build email failed: {e}"))?;
+    let email = if msg.format == MessageFormat::Markdown {
+        let html = markdown_to_safe_html(&msg.title, &msg.body);
+        builder
+            .multipart(MultiPart::alternative_plain_html(msg.body.clone(), html))
+            .map_err(|e| format!("build email failed: {e}"))?
+    } else {
+        builder
+            .header(ContentType::TEXT_PLAIN)
+            .body(msg.body.clone())
+            .map_err(|e| format!("build email failed: {e}"))?
+    };
 
     let mut transport_builder = match tls_mode {
         "starttls" => SmtpTransport::starttls_relay(&host)
@@ -818,8 +1068,8 @@ mod tests {
             ("feishu_bot", json!({"webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/abc?k=1", "secret": "fs-sec"})),
             ("telegram", json!({"bot_token": "123:ABC", "chat_id": "99", "proxy": "http://u:p@127.0.0.1:7890"})),
             ("bark", json!({"key": "dev-key", "server": "https://api.day.app"})),
-            ("ntfy", json!({"topic": "alerts", "server": "https://ntfy.sh"})),
-            ("webhook", json!({"url": "https://example.com/hook?token=xyz", "proxy": "socks5://alice:p@ss@127.0.0.1:7891/path"})),
+            ("ntfy", json!({"topic": "alerts", "server": "https://ntfy.sh", "token": "ntfy-tok"})),
+            ("webhook", json!({"url": "https://example.com/hook?token=xyz", "secret": "wh-sec", "headers": {"Authorization": "Bearer abc", "X-Env": "prod"}, "proxy": "socks5://alice:p@ss@127.0.0.1:7891/path"})),
             ("discord", json!({"webhook": "https://discord.com/api/webhooks/12345/secret_tok?thread_id=9"})),
             ("slack", json!({"webhook": "https://hooks.slack.com/services/T1/B1/SECRET1"})),
             ("pushplus", json!({"token": "pp-tok-123"})),
@@ -884,15 +1134,90 @@ mod tests {
         assert_eq!(dingtalk_payload(&md)["msgtype"], "markdown");
         assert_eq!(wecom_bot_payload(&md)["msgtype"], "markdown");
         assert_eq!(feishu_payload(&md)["msg_type"], "interactive");
-        assert_eq!(telegram_payload("1", &md)["parse_mode"], "Markdown");
-        assert_eq!(ntfy_payload("ops", &md)["markdown"], true);
+        assert_eq!(telegram_payload(&json!({}), "1", &md)["parse_mode"], "Markdown");
+        assert_eq!(ntfy_payload(&json!({}), "ops", &md)["markdown"], true);
 
         let txt = OutMessage::text("磁盘告警", "Usage 95%");
         assert_eq!(dingtalk_payload(&txt)["msgtype"], "text");
         assert_eq!(wecom_bot_payload(&txt)["msgtype"], "text");
         assert_eq!(feishu_payload(&txt)["msg_type"], "text");
-        assert!(telegram_payload("1", &txt).get("parse_mode").is_none());
-        assert!(ntfy_payload("ops", &txt).get("markdown").is_none());
+        assert!(telegram_payload(&json!({}), "1", &txt).get("parse_mode").is_none());
+        assert!(ntfy_payload(&json!({}), "ops", &txt).get("markdown").is_none());
+    }
+
+    #[test]
+    fn wecom_cache_key_dingtalk_sep_optional_fields_and_smtp_html() {
+        assert_ne!(
+            wecom_token_cache_key("ww1", "secA"),
+            wecom_token_cache_key("ww1", "secB")
+        );
+        let u1 = dingtalk_signed_url("https://oapi.dingtalk.com/robot/send?access_token=abc", "S", 123);
+        assert!(u1.contains("?access_token=abc&timestamp=123&sign="));
+        let u2 = dingtalk_signed_url("https://mock.local/ding", "S", 123);
+        assert!(u2.contains("/ding?timestamp=123&sign="));
+
+        // 缺省不注入额外字段
+        let txt = OutMessage::text("T", "B");
+        let bark_def = bark_payload(&json!({}), "k", &txt);
+        assert!(bark_def.get("group").is_none() && bark_def.get("sound").is_none());
+        let bark_opt = bark_payload(
+            &json!({"group": "ops", "sound": "alarm", "level": "critical", "icon": "https://x/i.png", "url": "https://x"}),
+            "k",
+            &txt,
+        );
+        assert_eq!(bark_opt["group"], "ops");
+        assert_eq!(bark_opt["level"], "critical");
+
+        let ntfy_opt = ntfy_payload(&json!({"priority": 5, "tags": "warning,disk"}), "ops", &txt);
+        assert_eq!(ntfy_opt["priority"], 5);
+        assert_eq!(ntfy_opt["tags"], json!(["warning", "disk"]));
+
+        let tg_opt = telegram_payload(
+            &json!({"message_thread_id": 42, "disable_notification": true}),
+            "100",
+            &txt,
+        );
+        assert_eq!(tg_opt["message_thread_id"], 42);
+        assert_eq!(tg_opt["disable_notification"], true);
+
+        let html = markdown_to_safe_html("标题<1>", "**粗体**\n<script>alert(1)</script>");
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("<strong>粗体</strong>"));
+    }
+
+    #[test]
+    fn webhook_headers_signing_and_ntfy_token_mask_restore() {
+        let sig = hmac_sha256_hex("key", "msg");
+        assert_eq!(sig.len(), 64);
+
+        let cfg = json!({
+            "url": "https://example.com/hook",
+            "secret": "wh-sec",
+            "headers": {
+                "Authorization": "Bearer abc",
+                "X-Api-Key": "k99",
+                "X-Env": "prod",
+                "Host": "evil.local",
+                "X-Bad": "a\r\nb"
+            }
+        });
+        let sanitized = sanitize_webhook_headers(&cfg);
+        assert!(sanitized.iter().any(|(k, v)| k == "X-Env" && v == "prod"));
+        assert!(!sanitized.iter().any(|(k, _)| k == "Host" || k == "X-Bad"));
+
+        let masked = mask_config("webhook", &cfg);
+        assert_eq!(masked["secret"], "***");
+        assert_eq!(masked["headers"]["Authorization"], "***");
+        assert_eq!(masked["headers"]["X-Api-Key"], "***");
+        assert_eq!(masked["headers"]["X-Env"], "prod");
+        let restored = restore_masked_config("webhook", &masked, &cfg);
+        assert_eq!(restored, cfg);
+
+        let ntfy_cfg = json!({"topic": "ops", "token": "tk_123"});
+        let ntfy_masked = mask_config("ntfy", &ntfy_cfg);
+        assert_eq!(ntfy_masked["token"], "***");
+        assert_eq!(restore_masked_config("ntfy", &ntfy_masked, &ntfy_cfg), ntfy_cfg);
     }
 
     #[test]

@@ -1,8 +1,11 @@
 <script setup>
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
 
 const props = defineProps({
   logs: { type: Array, required: true },
+  tasks: { type: Array, default: () => [] },
+  channels: { type: Array, default: () => [] },
+  logTotal: { type: Number, default: 0 },
   logFilter: { type: Object, required: true },
   api: { type: Function, required: true },
   notify: { type: Function, required: true },
@@ -11,6 +14,17 @@ const emit = defineEmits(['refresh'])
 
 const detail = ref(null)
 const replaying = ref(false)
+const totalPages = computed(() => Math.max(1, Math.ceil((props.logTotal || 0) / 50)))
+
+const applyFilter = () => {
+  props.logFilter.page = 1
+  emit('refresh')
+}
+const gotoPage = (p) => {
+  if (p < 1 || p > totalPages.value || p === props.logFilter.page) return
+  props.logFilter.page = p
+  emit('refresh')
+}
 
 const openDetail = async (row) => {
   try {
@@ -32,12 +46,21 @@ const replay = async (id) => {
 
 <template>
   <div class="page-head">
-    <h2>推送日志</h2>
+    <h2>推送日志 <span class="muted">共 {{ logTotal }} 条</span></h2>
     <div class="row">
-      <select v-model="logFilter.status" @change="emit('refresh')" style="width:auto">
+      <select v-model="logFilter.task" @change="applyFilter" style="width:auto;max-width:160px">
+        <option value="">全部任务</option>
+        <option v-for="t in tasks" :key="t.id" :value="String(t.id)">{{ t.name }}</option>
+      </select>
+      <select v-model="logFilter.channel" @change="applyFilter" style="width:auto;max-width:160px">
+        <option value="">全部渠道</option>
+        <option v-for="c in channels" :key="c.id" :value="String(c.id)">{{ c.name }}</option>
+      </select>
+      <select v-model="logFilter.status" @change="applyFilter" style="width:auto">
         <option value="">全部状态</option><option value="ok">成功</option><option value="failed">失败</option>
       </select>
-      <button class="ghost" @click="emit('refresh')">刷新</button>
+      <input v-model="logFilter.q" placeholder="搜索标题/摘要/错误" @keyup.enter="applyFilter" style="width:190px" />
+      <button class="ghost" @click="applyFilter">查询</button>
     </div>
   </div>
   <div class="card">
@@ -62,6 +85,13 @@ const replay = async (id) => {
         <tr v-if="!logs.length"><td colspan="8" class="muted" style="text-align:center;padding:30px 0">暂无日志</td></tr>
       </tbody>
     </table>
+    <div class="spread" style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border)">
+      <span class="muted">第 {{ logFilter.page }} / {{ totalPages }} 页（共 {{ logTotal }} 条）</span>
+      <div class="row">
+        <button class="ghost" :disabled="logFilter.page <= 1" @click="gotoPage(logFilter.page - 1)">上一页</button>
+        <button class="ghost" :disabled="logFilter.page >= totalPages" @click="gotoPage(logFilter.page + 1)">下一页</button>
+      </div>
+    </div>
   </div>
 
   <div v-if="detail" class="overlay" @click.self="detail = null">

@@ -133,6 +133,7 @@ mod tests {
             path: "/metrics".into(),
             query: String::new(),
             body: Value::Null,
+            body_state: crate::http::BodyState::Empty,
             ip: String::new(),
             user_agent: String::new(),
             session_token: None,
@@ -150,7 +151,7 @@ mod tests {
             crate::config::Config {
                 db_path: db_path.clone(),
                 bind_addr: String::new(),
-                metrics_token: None,
+                ..Default::default()
             },
             Arc::new(FakeChannelSender::with_script(vec![])),
         );
@@ -195,6 +196,7 @@ mod tests {
                 db_path,
                 bind_addr: String::new(),
                 metrics_token: Some("secret-m".into()),
+                ..Default::default()
             },
             Arc::new(FakeChannelSender::with_script(vec![])),
         );

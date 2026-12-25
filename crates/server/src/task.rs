@@ -280,6 +280,20 @@ pub fn update(db: &Db, id: i64, patch: TaskUpdate<'_>) -> Result<(), TaskError> 
         }
         if let Some(bindings) = patch.bindings.as_deref() {
             validate_bindings(tx, bindings)?;
+            let new_tpls: HashSet<i64> = bindings.iter().map(|b| b.template_id).collect();
+            let mut stmt = tx
+                .prepare("SELECT DISTINCT template_id FROM heartbeats WHERE task_id = ?1")
+                .expect("query heartbeat templates");
+            let hb_tpls: Vec<i64> = stmt
+                .query_map(params![id], |r| r.get(0))
+                .expect("map heartbeat templates")
+                .flatten()
+                .collect();
+            if hb_tpls.iter().any(|tid| !new_tpls.contains(tid)) {
+                return Err(TaskError::Conflict(
+                    "cannot unbind template still referenced by heartbeats".into(),
+                ));
+            }
         }
         if let Some(name) = patch.name {
             if name.is_empty() {
@@ -747,5 +761,51 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(resolve_binding(&tmp.db, 2, "", true), Err(TaskError::BadRequest(_))));
+    }
+
+    #[test]
+    fn update_rejects_unbinding_template_referenced_by_heartbeat() {
+        let tmp = TempDb::new("task-hb-ref");
+        let (t1, t2, c1) = seed_refs(&tmp.db);
+        create(
+            &tmp.db,
+            "ops",
+            &[
+                BindingInput { template_id: t1, channel_ids: vec![c1], fallback_channel_ids: vec![] },
+                BindingInput { template_id: t2, channel_ids: vec![c1], fallback_channel_ids: vec![] },
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+        tmp.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO heartbeats (user_id, name, token_hash, token_prefix, task_id, template_id, interval_secs, grace_secs)
+                 VALUES (1, 'cron', 'h1', 'hb1', 1, ?1, 60, 10)",
+                params![t2],
+            )
+            .unwrap();
+        });
+
+        let err = update(
+            &tmp.db,
+            1,
+            TaskUpdate {
+                name: None,
+                enabled: None,
+                retry: None,
+                policy: None,
+                bindings: Some(vec![BindingInput {
+                    template_id: t1,
+                    channel_ids: vec![c1],
+                    fallback_channel_ids: vec![],
+                }]),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, TaskError::Conflict(_)));
+
+        // 原有两条绑定应完整保留
+        assert!(resolve_binding(&tmp.db, 1, &t2.to_string(), false).is_ok());
     }
 }

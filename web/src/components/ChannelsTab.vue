@@ -22,7 +22,7 @@ const CHANNEL_FIELDS = {
   telegram: [['bot_token', 'Bot Token'], ['chat_id', 'Chat ID']],
   bark: [['key', '设备 Key'], ['server', '服务端（默认官方）']],
   ntfy: [['topic', '主题名'], ['server', '服务端（默认官方）']],
-  webhook: [['url', '回调 URL']],
+  webhook: [['url', '回调 URL'], ['secret', 'HMAC 签名 secret（可选，输出 X-Hummingbird-Signature）']],
   discord: [['webhook', 'Discord Webhook URL']],
   slack: [['webhook', 'Slack Incoming Webhook URL']],
   pushplus: [['token', 'PushPlus Token'], ['topic', '群组编码（可选）'], ['channel', '渠道（可选，如 wechat）']],
@@ -34,6 +34,20 @@ const CHANNEL_FIELDS = {
     ['from', '发件人地址'], ['to', '收件人（多个用逗号分隔）'],
   ],
 }
+const CHANNEL_ADVANCED_FIELDS = {
+  bark: [
+    ['group', '分组（group，可选）'], ['sound', '提示音（sound，可选）'],
+    ['level', '级别（level，如 critical / timeSensitive）'], ['icon', '图标 URL（icon，可选）'],
+    ['url', '点击跳转 URL（url，可选）'],
+  ],
+  ntfy: [
+    ['token', 'Bearer Token（可选）'], ['priority', '优先级 1–5（可选）'],
+    ['tags', '标签（逗号分隔，如 warning,disk）'],
+  ],
+  telegram: [
+    ['message_thread_id', '话题 ID（message_thread_id，整数可选）'],
+  ],
+}
 const CHANNEL_TYPE_LABELS = {
   dingtalk_bot: '钉钉机器人', wecom_bot: '企微机器人', wecom_app: '企微应用',
   feishu_bot: '飞书机器人', telegram: 'Telegram', bark: 'Bark', ntfy: 'ntfy', webhook: 'Webhook',
@@ -41,31 +55,66 @@ const CHANNEL_TYPE_LABELS = {
 }
 
 const showModal = ref(false)
+const headerRows = ref([])
 const chForm = reactive({ id: null, type: 'webhook', name: '', config: {}, proxy: '', rate_limit_per_min: '', enabled: true })
 const chFields = computed(() => CHANNEL_FIELDS[chForm.type] || [])
+const chAdvFields = computed(() => CHANNEL_ADVANCED_FIELDS[chForm.type] || [])
 
 const openNew = () => {
   Object.assign(chForm, { id: null, type: 'webhook', name: '', config: {}, proxy: '', rate_limit_per_min: '', enabled: true })
+  headerRows.value = []
   showModal.value = true
 }
 const edit = (c) => {
   const cfg = { ...(c.config || {}) }
   const proxy = cfg.proxy || ''
   const rate = cfg.rate_limit_per_min ?? ''
+  const headersObj = cfg.headers && typeof cfg.headers === 'object' ? cfg.headers : {}
+  headerRows.value = Object.entries(headersObj).map(([k, v]) => ({ key: k, value: String(v ?? '') }))
   delete cfg.proxy
   delete cfg.rate_limit_per_min
+  delete cfg.headers
   Object.assign(chForm, { id: c.id, type: c.type, name: c.name, config: cfg, proxy, rate_limit_per_min: rate, enabled: c.enabled })
   showModal.value = true
 }
+const addHeaderRow = () => headerRows.value.push({ key: '', value: '' })
 const save = async () => {
   const cfg = { ...chForm.config }
   if (chForm.type === 'smtp' && cfg.port !== undefined && cfg.port !== '') cfg.port = Number(cfg.port)
   if (chForm.type === 'wecom_app' && cfg.agentid !== undefined && cfg.agentid !== '') cfg.agentid = Number(cfg.agentid)
+  if (chForm.type === 'ntfy') {
+    if (cfg.priority === '' || cfg.priority === undefined) delete cfg.priority
+    else cfg.priority = Number(cfg.priority)
+    if (cfg.token === '') delete cfg.token
+    if (cfg.tags === '') delete cfg.tags
+  }
+  if (chForm.type === 'telegram') {
+    if (cfg.message_thread_id === '' || cfg.message_thread_id === undefined) delete cfg.message_thread_id
+    else cfg.message_thread_id = Number(cfg.message_thread_id)
+    if (!cfg.disable_notification) delete cfg.disable_notification
+  }
+  if (chForm.type === 'bark') {
+    for (const k of ['group', 'sound', 'level', 'icon', 'url']) {
+      if (cfg[k] === '') delete cfg[k]
+    }
+  }
+  if (chForm.type === 'webhook') {
+    if (cfg.secret === '') delete cfg.secret
+    const headers = {}
+    for (const row of headerRows.value) {
+      const k = row.key.trim()
+      if (k) headers[k] = row.value
+    }
+    if (Object.keys(headers).length) cfg.headers = headers
+    else delete cfg.headers
+  }
   if (chForm.proxy) cfg.proxy = chForm.proxy
   if (chForm.rate_limit_per_min !== '' && Number(chForm.rate_limit_per_min) > 0) {
     cfg.rate_limit_per_min = Number(chForm.rate_limit_per_min)
   }
-  const body = { type: chForm.type, name: chForm.name, config: cfg, enabled: chForm.enabled }
+  const body = chForm.id
+    ? { name: chForm.name, config: cfg, enabled: chForm.enabled }
+    : { type: chForm.type, name: chForm.name, config: cfg, enabled: chForm.enabled }
   try {
     if (chForm.id) await props.api('PUT', `/api/channels/${chForm.id}`, body)
     else await props.api('POST', '/api/channels', body)
@@ -83,8 +132,11 @@ const test = async (c) => {
 }
 const del = (c) => props.askConfirm(
   '删除渠道',
-  `确定删除渠道「${c.name}」？已绑定它的任务推送时会失败。`,
-  async () => { await props.api('DELETE', `/api/channels/${c.id}`); props.notify('已删除'); emit('refresh') },
+  `确定删除渠道「${c.name}」？若仍被任务（主或备用渠道）引用，服务端将返回 409 并提示先解绑。`,
+  async () => {
+    try { await props.api('DELETE', `/api/channels/${c.id}`); props.notify('已删除'); emit('refresh') }
+    catch (e) { props.notify('删除失败：' + e.message) }
+  },
 )
 </script>
 
@@ -125,7 +177,7 @@ const del = (c) => props.askConfirm(
       <div class="modal-body">
         <div class="form-grid">
           <label class="field">类型
-            <select v-model="chForm.type">
+            <select v-model="chForm.type" :disabled="!!chForm.id">
               <option v-for="t in CHANNEL_TYPES" :key="t" :value="t">{{ CHANNEL_TYPE_LABELS[t] }}（{{ t }}）</option>
             </select>
           </label>
@@ -139,8 +191,35 @@ const del = (c) => props.askConfirm(
           <label class="field full">代理（可选，Telegram 等境外渠道需要；SMTP 不走 HTTP 代理）
             <input v-model="chForm.proxy" placeholder="http://127.0.0.1:7890 或 socks5://…" />
           </label>
+
+          <details v-if="chAdvFields.length || chForm.type === 'telegram'" class="full" style="border:1px solid var(--border);border-radius:10px;padding:10px 12px">
+            <summary class="muted" style="cursor:pointer;font-weight:500">高级可选参数</summary>
+            <div class="form-grid" style="margin-top:10px">
+              <label class="field" v-for="[k, label] in chAdvFields" :key="k">{{ label }}
+                <input v-model="chForm.config[k]" :type="k === 'priority' || k === 'message_thread_id' ? 'number' : 'text'" :placeholder="k" />
+              </label>
+              <div v-if="chForm.type === 'telegram'" class="field full spread" style="flex-direction:row;align-items:center">
+                <span style="font-size:13px;color:var(--text)">静默发送（disable_notification）</span>
+                <label class="switch"><input type="checkbox" v-model="chForm.config.disable_notification"><i></i></label>
+              </div>
+            </div>
+          </details>
+
+          <div v-if="chForm.type === 'webhook'" class="full" style="border:1px solid var(--border);border-radius:10px;padding:10px 12px">
+            <div class="spread" style="margin-bottom:8px">
+              <span class="muted">自定义请求头（敏感头名如 Authorization / X-Api-Key 自动脱敏）</span>
+              <button class="ghost" style="padding:3px 10px" @click="addHeaderRow">＋ 请求头</button>
+            </div>
+            <div v-for="(h, i) in headerRows" :key="i" class="row" style="margin-bottom:6px;flex-wrap:nowrap">
+              <input v-model="h.key" placeholder="Header 名称，如 X-Env" style="flex:1" />
+              <input v-model="h.value" placeholder="Header 值" style="flex:1.4" />
+              <button class="modal-x" @click="headerRows.splice(i, 1)">✕</button>
+            </div>
+            <p v-if="!headerRows.length" class="muted" style="margin:0;font-size:12px">未设置自定义请求头</p>
+          </div>
+
           <p v-if="chForm.id" class="muted full" style="margin:0;font-size:12px">
-            保留 <code>***</code>、<code>?***</code>、<code>/***</code> 或 <code>scheme://***@host</code> 将维持原凭据（修改 URL 基础路径时不会误回填旧密钥）。
+            编辑时类型不可更改；保留 <code>***</code>、<code>?***</code>、<code>/***</code> 或 <code>scheme://***@host</code> 将维持原凭据与敏感请求头值。
           </p>
           <div class="field full spread" style="flex-direction:row;align-items:center">
             <span style="font-size:13px;color:var(--text)">启用该渠道</span>

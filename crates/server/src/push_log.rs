@@ -225,7 +225,21 @@ pub fn maybe_cleanup(db: &Db) {
     });
 }
 
-/// 推送日志查询：分页（每页 50），支持 task/status/channel 过滤，total 与 WHERE 口径一致
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 推送日志查询：分页（每页 50），支持 task/status/channel/q 过滤，total 与 WHERE 口径一致
 pub fn list_messages(db: &Db, query: &str) -> Value {
     let pairs: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
@@ -234,7 +248,8 @@ pub fn list_messages(db: &Db, query: &str) -> Value {
         .iter()
         .find(|(k, _)| k == "page")
         .and_then(|(_, v)| v.parse().ok())
-        .unwrap_or(1);
+        .unwrap_or(1)
+        .max(1);
 
     let mut where_sql = String::new();
     let mut args: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
@@ -252,6 +267,16 @@ pub fn list_messages(db: &Db, query: &str) -> Value {
                 where_sql.push_str(&format!(" AND p.status = ?{}", args.len() + 1));
                 args.push(Box::new(v.clone()));
             }
+            "q" => {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    let idx = args.len() + 1;
+                    where_sql.push_str(&format!(
+                        " AND (p.title LIKE ?{idx} ESCAPE '\\' OR p.content_brief LIKE ?{idx} ESCAPE '\\' OR COALESCE(p.error, '') LIKE ?{idx} ESCAPE '\\')"
+                    ));
+                    args.push(Box::new(format!("%{}%", escape_like(trimmed))));
+                }
+            }
             _ => {}
         }
     }
@@ -260,7 +285,7 @@ pub fn list_messages(db: &Db, query: &str) -> Value {
         "FROM push_logs p
          LEFT JOIN tasks t ON t.id = p.task_id
          LEFT JOIN channels c ON c.id = p.channel_id
-         WHERE 1=1{where_sql}"
+         WHERE p.user_id = 1{where_sql}"
     );
     let count_sql = format!("SELECT COUNT(*) {from_where}");
     let list_sql = format!(
@@ -269,7 +294,7 @@ pub fn list_messages(db: &Db, query: &str) -> Value {
                 t.name, c.name, p.retries
          {from_where}
          ORDER BY p.id DESC LIMIT 50 OFFSET {}",
-        (page.max(1) - 1) * 50
+        (page - 1) * 50
     );
 
     db.with_conn(|conn| {
@@ -302,13 +327,13 @@ pub fn list_messages(db: &Db, query: &str) -> Value {
     })
 }
 
-/// 概览统计（UTC 口径）：今日总数/成功/失败、近 7 天逐日与渠道分布 TOP8、待重试计数
+/// 概览统计（UTC 口径）：今日总数/成功/失败、近 7 天逐日与渠道分布 TOP8、待重试与失联计数
 pub fn overview(db: &Db) -> Value {
     db.with_conn(|conn| {
         let (total, ok): (i64, i64) = conn
             .query_row(
                 "SELECT COUNT(*), SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END)
-                 FROM push_logs WHERE created_at >= date('now')",
+                 FROM push_logs WHERE user_id = 1 AND created_at >= date('now')",
                 [],
                 |r| Ok((r.get(0)?, r.get(1).unwrap_or(0))),
             )
@@ -318,6 +343,14 @@ pub fn overview(db: &Db) -> Value {
         let tasks: i64 = conn.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0)).unwrap();
         let pending_retries: i64 =
             conn.query_row("SELECT COUNT(*) FROM retry_queue", [], |r| r.get(0)).unwrap();
+        let (heartbeats_total, heartbeats_down): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status='down' THEN 1 ELSE 0 END), 0)
+                 FROM heartbeats WHERE enabled = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
 
         let mut days7 = Vec::new();
         {
@@ -325,7 +358,7 @@ pub fn overview(db: &Db) -> Value {
                 .prepare(
                     "SELECT date(created_at) d, COUNT(*), SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END)
                      FROM push_logs
-                     WHERE created_at >= date('now', '-6 days', 'start of day')
+                     WHERE user_id = 1 AND created_at >= date('now', '-6 days', 'start of day')
                      GROUP BY d ORDER BY d",
                 )
                 .unwrap();
@@ -349,7 +382,7 @@ pub fn overview(db: &Db) -> Value {
                 .prepare(
                     "SELECT COALESCE(c.name, '未知') name, COUNT(*) n
                      FROM push_logs p LEFT JOIN channels c ON c.id = p.channel_id
-                     WHERE p.created_at >= date('now', '-6 days', 'start of day')
+                     WHERE p.user_id = 1 AND p.created_at >= date('now', '-6 days', 'start of day')
                      GROUP BY p.channel_id ORDER BY n DESC LIMIT 8",
                 )
                 .unwrap();
@@ -372,6 +405,8 @@ pub fn overview(db: &Db) -> Value {
             "days7": days7,
             "channels7": channels7,
             "pending_retries": pending_retries,
+            "heartbeats_total": heartbeats_total,
+            "heartbeats_down": heartbeats_down,
         })
     })
 }
@@ -526,5 +561,92 @@ mod tests {
         });
         let legacy_detail = get_message_detail(&tmp.db, legacy_id).unwrap();
         assert_eq!(legacy_detail["content"], "legacy-brief");
+    }
+
+    #[test]
+    fn list_messages_q_search_and_overview_heartbeat_counts() {
+        let tmp = TempDb::new("push-log-q-hb");
+        insert_standalone_log(
+            &tmp.db,
+            LogEntry {
+                task_id: 1,
+                template_id: 1,
+                channel_id: 1,
+                title: "CPU_100% alert",
+                body: "node-alpha high load",
+                ok: false,
+                via_proxy: false,
+                error: Some("timeout 504"),
+                cost_ms: 10,
+                retries: 0,
+            },
+        );
+        insert_standalone_log(
+            &tmp.db,
+            LogEntry {
+                task_id: 1,
+                template_id: 1,
+                channel_id: 1,
+                title: "normal",
+                body: "everything ok",
+                ok: true,
+                via_proxy: false,
+                error: None,
+                cost_ms: 3,
+                retries: 0,
+            },
+        );
+        // 含通配符字面量 % 的检索必须被转义
+        let r_pct = list_messages(&tmp.db, "q=100%25");
+        assert_eq!(r_pct["total"], 1);
+        let r_body = list_messages(&tmp.db, "q=node-alpha");
+        assert_eq!(r_body["total"], 1);
+        let r_err = list_messages(&tmp.db, "q=504");
+        assert_eq!(r_err["total"], 1);
+
+        // overview 仅统计 enabled=1 的心跳（先造 task/template 满足外键约束）
+        tmp.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO templates (user_id, name, title_tpl, body_tpl, variables_json)
+                 VALUES (1, 'hb-tpl', 'T', 'B', '[]')",
+                [],
+            )
+            .unwrap();
+            let tpl_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO tasks (user_id, name, token_hash, token_prefix, retry_json, policy_json)
+                 VALUES (1, 'hb-task', 'th', 'tp', '{}', '{}')",
+                [],
+            )
+            .unwrap();
+            let task_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO task_bindings (task_id, template_id, channel_ids_json, fallback_channel_ids_json)
+                 VALUES (?1, ?2, '[]', '[]')",
+                params![task_id, tpl_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO heartbeats (user_id, name, enabled, token_hash, token_prefix, task_id, template_id, interval_secs, grace_secs, status)
+                 VALUES (1, 'hb-down', 1, 'h1', 'p1', ?1, ?2, 60, 10, 'down')",
+                params![task_id, tpl_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO heartbeats (user_id, name, enabled, token_hash, token_prefix, task_id, template_id, interval_secs, grace_secs, status)
+                 VALUES (1, 'hb-ok', 1, 'h2', 'p2', ?1, ?2, 60, 10, 'ok')",
+                params![task_id, tpl_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO heartbeats (user_id, name, enabled, token_hash, token_prefix, task_id, template_id, interval_secs, grace_secs, status)
+                 VALUES (1, 'hb-off', 0, 'h3', 'p3', ?1, ?2, 60, 10, 'down')",
+                params![task_id, tpl_id],
+            )
+            .unwrap();
+        });
+        let ov = overview(&tmp.db);
+        assert_eq!(ov["heartbeats_total"], 2);
+        assert_eq!(ov["heartbeats_down"], 1);
     }
 }

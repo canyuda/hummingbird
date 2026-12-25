@@ -96,6 +96,21 @@ impl Lockout {
         map.remove(&format!("u:{username}"));
         map.remove(&format!("i:{ip}"));
     }
+
+    /// 清理已过期的锁定条目，防止长期暴露公网被扫描时内存持续增长
+    pub fn prune_expired(&self) -> usize {
+        self.prune_expired_at(Instant::now())
+    }
+
+    pub fn prune_expired_at(&self, now: Instant) -> usize {
+        let mut map = self.failures.lock().unwrap();
+        let before = map.len();
+        map.retain(|_, (_, until)| match until {
+            Some(u) => now < *u,
+            None => true,
+        });
+        before - map.len()
+    }
 }
 
 #[cfg(test)]
@@ -122,5 +137,19 @@ mod tests {
         assert!(!lockout.is_locked("admin", "10.0.0.1"));
         assert!(!lockout.is_locked("admin", "10.0.0.2"));
         assert!(!lockout.is_locked("other", "10.0.0.1"));
+    }
+
+    #[test]
+    fn lockout_prune_expired_removes_only_elapsed_locks() {
+        let lockout = Lockout::default();
+        for _ in 0..5 {
+            lockout.record_failure("expired_user", "10.0.0.9");
+        }
+        lockout.record_failure("counting_user", "10.0.0.8");
+        assert_eq!(lockout.prune_expired_at(Instant::now()), 0);
+        // 超过 15 分钟窗口后，过期锁定被移除，未锁定计数项保留
+        let removed = lockout.prune_expired_at(Instant::now() + LOCK_WINDOW + Duration::from_secs(1));
+        assert_eq!(removed, 2); // u:expired_user + i:10.0.0.9
+        assert!(lockout.failures.lock().unwrap().contains_key("u:counting_user"));
     }
 }

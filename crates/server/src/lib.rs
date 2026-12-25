@@ -29,7 +29,17 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tiny_http::{Request, Response};
 
-/// 在途请求/投递计数器：优雅退出时等待收口或超时
+/// 统一装箱响应类型：支持普通内存 JSON 与 O(1) 堆内存的文件流式响应
+pub type ResponseBox = Response<Box<dyn std::io::Read + Send>>;
+
+pub fn box_resp<R: std::io::Read + Send + 'static>(resp: Response<R>) -> ResponseBox {
+    let status = resp.status_code();
+    let headers = resp.headers().to_vec();
+    let len = resp.data_length();
+    Response::new(status, headers, Box::new(resp.into_reader()), len, None)
+}
+
+/// 在途请求/投递计数器：兼顾并发硬上限与优雅退出收口
 #[derive(Default)]
 pub struct InflightTracker {
     count: Mutex<usize>,
@@ -37,12 +47,23 @@ pub struct InflightTracker {
 }
 
 pub struct InflightGuard<'a>(&'a InflightTracker);
+pub struct OwnedInflightGuard(Arc<InflightTracker>);
 
 impl InflightTracker {
     pub fn enter(&self) -> InflightGuard<'_> {
         let mut n = self.count.lock().unwrap();
         *n += 1;
         InflightGuard(self)
+    }
+
+    /// 原子占位（用于 accept 主线程并发护栏）：达到 limit 立即返回 None，不派生线程
+    pub fn try_enter(self: &Arc<Self>, limit: usize) -> Option<OwnedInflightGuard> {
+        let mut n = self.count.lock().unwrap();
+        if *n >= limit {
+            return None;
+        }
+        *n += 1;
+        Some(OwnedInflightGuard(Arc::clone(self)))
     }
 
     pub fn active(&self) -> usize {
@@ -67,6 +88,16 @@ impl InflightTracker {
 }
 
 impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        let mut n = self.0.count.lock().unwrap();
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            self.0.zero.notify_all();
+        }
+    }
+}
+
+impl Drop for OwnedInflightGuard {
     fn drop(&mut self) {
         let mut n = self.0.count.lock().unwrap();
         *n = n.saturating_sub(1);
@@ -169,8 +200,11 @@ pub fn spawn_scheduler(state: Arc<AppState>, max_wait: Duration) -> scheduler::S
             push_log::maybe_cleanup(&state.db);
             let sessions = state.db.prune_expired_sessions();
             let dedups = state.dedup.prune_expired();
-            if sessions > 0 || dedups > 0 {
-                log::info!("scheduler housekeep: pruned {sessions} sessions, {dedups} dedup keys");
+            let lockouts = state.lockout.prune_expired();
+            if sessions > 0 || dedups > 0 || lockouts > 0 {
+                log::info!(
+                    "scheduler housekeep: pruned {sessions} sessions, {dedups} dedup keys, {lockouts} lockouts"
+                );
             }
         }
         push::next_due_wait(&state.db, max_wait)
@@ -189,10 +223,14 @@ pub fn serve_listener(
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
+        // 并发护栏：超限直接在 accept 主线程快返 503，不继续派生处理线程
+        let Some(guard) = state.inflight.try_enter(state.cfg.max_concurrency) else {
+            let _ = request.respond(into_response(err(503, "server busy")));
+            continue;
+        };
         let st = Arc::clone(&state);
         std::thread::spawn(move || {
-            let inflight = Arc::clone(&st.inflight);
-            let _guard = inflight.enter();
+            let _guard = guard;
             route(request, st);
         });
     }
@@ -229,7 +267,7 @@ fn reset_password() {
 }
 
 fn route(mut request: Request, state: Arc<AppState>) {
-    let ctx = http::take_ctx(&mut request);
+    let ctx = http::take_ctx(&mut request, state.cfg.trust_proxy);
     let method = ctx.method.clone();
     let path = ctx.path.clone();
     let started = Instant::now();
@@ -253,46 +291,61 @@ fn path_id_action<'a>(path: &'a str, prefix: &str) -> Option<(i64, &'a str)> {
     }
 }
 
-/// 集中路由总入口：公开端点 → 任务/心跳令牌端点 → 会话+CSRF 守卫的管理 API → 内嵌静态前端
-pub fn dispatch(ctx: ReqCtx, state: &Arc<AppState>) -> Response<std::io::Cursor<Vec<u8>>> {
+/// 集中路由总入口：体校验 → 公开端点 → 任务/心跳令牌端点 → 会话+CSRF 守卫的管理 API → 内嵌静态前端
+pub fn dispatch(ctx: ReqCtx, state: &Arc<AppState>) -> ResponseBox {
     let ReqCtx { method, path, .. } = &ctx;
     let m = method.as_str();
 
+    // ---- 0. 请求体上限与 JSON 语法显式拦截（豁免空体与 /hb/*） ----
+    if !path.starts_with("/hb/") {
+        if ctx.body_state == http::BodyState::TooLarge {
+            return box_resp(into_response(err(413, "payload too large")));
+        }
+        if (path.starts_with("/api/") || (m == "POST" && path.starts_with("/push/")))
+            && ctx.body_state == http::BodyState::InvalidJson
+        {
+            return box_resp(into_response(err(400, "invalid json body")));
+        }
+    }
+
     // ---- 1. 公开端点 ----
     match (m, path.as_str()) {
-        ("GET", "/api/health") => return into_response((200, json!({"status": "ok"}), None)),
-        ("GET", "/metrics") => return metrics::handle(state, &ctx),
-        ("POST", "/api/auth/login") => return into_response(api_auth::login(state, &ctx)),
-        ("POST", "/api/auth/logout") => return into_response(api_auth::logout(state, &ctx)),
+        ("GET", "/api/health") => return box_resp(into_response((200, json!({"status": "ok"}), None))),
+        ("GET", "/metrics") => return box_resp(metrics::handle(state, &ctx)),
+        ("POST", "/api/auth/login") => return box_resp(into_response(api_auth::login(state, &ctx))),
+        ("POST", "/api/auth/logout") => return box_resp(into_response(api_auth::logout(state, &ctx))),
         _ => {}
     }
 
     // ---- 2. 外部推送与心跳上报端点（令牌认证，不校验 X-Requested-With） ----
-    if (m == "POST" && path == "/api/push") || (m == "GET" && path.starts_with("/push/")) {
-        return into_response(if m == "POST" {
-            push::api_push(state, &ctx)
+    if m == "POST" && path == "/api/push" {
+        return box_resp(into_response(push::api_push(state, &ctx)));
+    }
+    if (m == "GET" || m == "POST") && path.starts_with("/push/") {
+        return box_resp(into_response(if m == "POST" {
+            push::post_push_by_token(state, &ctx)
         } else {
             push::get_push(state, &ctx)
-        });
+        }));
     }
     if (m == "GET" || m == "POST") && path.starts_with("/hb/") {
-        return into_response(heartbeat::ping(state, &ctx));
+        return box_resp(into_response(heartbeat::ping(state, &ctx)));
     }
 
     // ---- 3. 会话 + CSRF 守卫的管理 API ----
     if path.starts_with("/api/") {
         let Some(session) = api_auth::current_session(state, &ctx.session_token) else {
-            return into_response(err(401, "unauthorized"));
+            return box_resp(into_response(err(401, "unauthorized")));
         };
         if m != "GET" && m != "HEAD" && !ctx.has_xhr_header {
-            return into_response(err(403, "missing X-Requested-With header"));
+            return box_resp(into_response(err(403, "missing X-Requested-With header")));
         }
         if session.must_change_password {
-            return into_response(match (m, path.as_str()) {
+            return box_resp(into_response(match (m, path.as_str()) {
                 ("GET", "/api/auth/me") => api_auth::me(state, &session),
                 ("PUT", "/api/auth/password") => api_auth::change_password(state, &session, &ctx),
                 _ => err(403, "password_change_required"),
-            });
+            }));
         }
         return admin_dispatch(m, path, &ctx, state, &session);
     }
@@ -301,7 +354,7 @@ pub fn dispatch(ctx: ReqCtx, state: &Arc<AppState>) -> Response<std::io::Cursor<
     if m == "GET" {
         return serve_static(path);
     }
-    into_response(err(404, "not found"))
+    box_resp(into_response(err(404, "not found")))
 }
 
 fn admin_dispatch(
@@ -310,7 +363,7 @@ fn admin_dispatch(
     ctx: &ReqCtx,
     state: &Arc<AppState>,
     session: &api_auth::Session,
-) -> Response<std::io::Cursor<Vec<u8>>> {
+) -> ResponseBox {
     if (m, path) == ("GET", "/api/settings/backup") {
         return api_admin::settings_backup(state);
     }
@@ -383,6 +436,11 @@ fn admin_dispatch(
             "DELETE" => api_admin::queue_delete(state, id),
             _ => err(405, "method not allowed"),
         }
+    } else if let Some((id, "")) = path_id_action(path, "/api/auth/sessions/") {
+        match m {
+            "DELETE" => api_auth::sessions_delete(state, session, ctx, id),
+            _ => err(405, "method not allowed"),
+        }
     } else if let Some((id, action)) = path_id_action(path, "/api/messages/") {
         match (m, action) {
             ("GET", "") => api_admin::messages_detail(state, id),
@@ -392,27 +450,38 @@ fn admin_dispatch(
     } else {
         match (m, path) {
             ("GET", "/api/auth/me") => api_auth::me(state, session),
+            ("GET", "/api/auth/sessions") => api_auth::sessions_list(state, session, ctx),
+            ("DELETE", "/api/auth/sessions/others") => {
+                api_auth::sessions_delete_others(state, session, ctx)
+            }
+            ("POST", "/api/templates/preview") => api_admin::templates_preview(ctx),
             ("GET", "/api/overview") => api_admin::overview(state),
             ("GET", "/api/messages") => api_admin::messages_list(state, ctx),
             ("GET", "/api/settings") => api_admin::settings_get(state),
             ("PUT", "/api/settings") => api_admin::settings_put(state, ctx),
+            ("GET", "/api/settings/export") => api_admin::settings_export(state, ctx),
+            ("POST", "/api/settings/import") => api_admin::settings_import(state, ctx),
             _ => err(404, "not found"),
         }
     };
-    into_response(resp)
+    box_resp(into_response(resp))
 }
 
-fn serve_static(path: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+fn serve_static(path: &str) -> ResponseBox {
     let rel = path.trim_start_matches('/');
     let file = if rel.is_empty() { "index.html" } else { rel };
     if let Some(embedded) = WebAssets::get(file) {
-        return Response::from_data(embedded.data.into_owned())
-            .with_header(http::ctype(mime_of(file)));
+        return box_resp(
+            Response::from_data(embedded.data.into_owned())
+                .with_header(http::ctype(mime_of(file))),
+        );
     }
     match WebAssets::get("index.html") {
-        Some(index) => Response::from_data(index.data.into_owned())
-            .with_header(http::ctype("text/html; charset=utf-8")),
-        None => into_response(err(404, "no embedded frontend")),
+        Some(index) => box_resp(
+            Response::from_data(index.data.into_owned())
+                .with_header(http::ctype("text/html; charset=utf-8")),
+        ),
+        None => box_resp(into_response(err(404, "no embedded frontend"))),
     }
 }
 

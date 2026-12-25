@@ -376,7 +376,7 @@ mod tests {
             crate::config::Config {
                 db_path,
                 bind_addr: String::new(),
-                metrics_token: None,
+                ..Default::default()
             },
             sender.clone(),
         );
@@ -425,6 +425,7 @@ mod tests {
             path: path.into(),
             query: String::new(),
             body,
+            body_state: crate::http::BodyState::Json,
             ip: String::new(),
             user_agent: String::new(),
             session_token: None,

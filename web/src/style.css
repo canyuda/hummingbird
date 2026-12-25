@@ -192,6 +192,11 @@ code { background: #f1f5f9; padding: 2px 6px; border-radius: 6px; font-size: 12p
   border: 1px solid color-mix(in srgb, var(--warn) 35%, #fff);
   color: #92400e;
 }
+.maint-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-bottom: 16px; padding: 11px 16px; border-radius: 10px;
+  background: #fef3c7; border: 1px solid #fcd34d; color: #92400e; font-size: 13.5px;
+}
 
 /* ---------- 任务绑定编辑器 ---------- */
 .binding {
