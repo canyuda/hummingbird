@@ -18,21 +18,22 @@ pub struct Session {
 pub fn current_session(state: &AppState, token: &Option<String>) -> Option<Session> {
     let token = token.as_ref()?;
     let hash = auth::sha256_hex(token);
-    let conn = state.db.0.lock().unwrap();
-    conn.query_row(
-        "SELECT u.id, u.username, u.must_change_password
-         FROM sessions s JOIN users u ON u.id = s.user_id
-         WHERE s.token_hash = ?1 AND s.expires_at > datetime('now')",
-        params![hash],
-        |r| {
-            Ok(Session {
-                user_id: r.get(0)?,
-                username: r.get(1)?,
-                must_change_password: r.get::<_, i64>(2)? != 0,
-            })
-        },
-    )
-    .ok()
+    state.db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT u.id, u.username, u.must_change_password
+             FROM sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.token_hash = ?1 AND s.expires_at > datetime('now')",
+            params![hash],
+            |r| {
+                Ok(Session {
+                    user_id: r.get(0)?,
+                    username: r.get(1)?,
+                    must_change_password: r.get::<_, i64>(2)? != 0,
+                })
+            },
+        )
+        .ok()
+    })
 }
 
 pub fn login(state: &AppState, ctx: &ReqCtx) -> Resp {
@@ -44,8 +45,7 @@ pub fn login(state: &AppState, ctx: &ReqCtx) -> Resp {
         return (403, json!({"error": "locked, retry in 15 minutes"}), None);
     }
 
-    let row = {
-        let conn = state.db.0.lock().unwrap();
+    let row = state.db.with_conn(|conn| {
         conn.query_row(
             "SELECT id, password_hash, must_change_password FROM users WHERE username = ?1",
             params![username],
@@ -58,7 +58,7 @@ pub fn login(state: &AppState, ctx: &ReqCtx) -> Resp {
             },
         )
         .ok()
-    };
+    });
 
     let verified = row
         .as_ref()
@@ -77,8 +77,7 @@ pub fn login(state: &AppState, ctx: &ReqCtx) -> Resp {
 
     let token = auth::gen_random_string(32);
     let hash = auth::sha256_hex(&token);
-    {
-        let conn = state.db.0.lock().unwrap();
+    state.db.with_conn(|conn| {
         conn.execute(
             "INSERT INTO sessions (token_hash, user_id, expires_at, ip, user_agent)
              VALUES (?1, ?2, datetime('now', '+7 days'), ?3, ?4)",
@@ -87,7 +86,7 @@ pub fn login(state: &AppState, ctx: &ReqCtx) -> Resp {
         .expect("insert session");
         conn.execute("UPDATE users SET last_login_at = datetime('now') WHERE id = ?1", params![user_id])
             .expect("update last_login");
-    }
+    });
     log::info!("login ok: {username} from {}", ctx.ip);
 
     let cookie = format!(
@@ -103,13 +102,10 @@ pub fn login(state: &AppState, ctx: &ReqCtx) -> Resp {
 pub fn logout(state: &AppState, ctx: &ReqCtx) -> Resp {
     if let Some(token) = &ctx.session_token {
         let hash = auth::sha256_hex(token);
-        state
-            .db
-            .0
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM sessions WHERE token_hash = ?1", params![hash])
-            .expect("delete session");
+        state.db.with_conn(|conn| {
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?1", params![hash])
+                .expect("delete session");
+        });
     }
     (
         200,
@@ -135,22 +131,20 @@ pub fn change_password(state: &AppState, session: &Session, ctx: &ReqCtx) -> Res
         return (400, json!({"error": "new password must be at least 8 chars"}), None);
     }
 
-    let stored: String = {
-        let conn = state.db.0.lock().unwrap();
+    let stored: String = state.db.with_conn(|conn| {
         conn.query_row(
             "SELECT password_hash FROM users WHERE id = ?1",
             params![session.user_id],
             |r| r.get(0),
         )
         .unwrap_or_default()
-    };
+    });
     if !auth::verify_password(old, &stored) {
         return (401, json!({"error": "invalid credentials"}), None);
     }
 
     let hash = auth::hash_password(new);
-    {
-        let conn = state.db.0.lock().unwrap();
+    state.db.with_conn(|conn| {
         conn.execute(
             "UPDATE users SET password_hash = ?1, must_change_password = 0 WHERE id = ?2",
             params![hash, session.user_id],
@@ -162,7 +156,7 @@ pub fn change_password(state: &AppState, session: &Session, ctx: &ReqCtx) -> Res
             params![session.user_id, auth::sha256_hex(ctx.session_token.as_deref().unwrap_or(""))],
         )
         .expect("purge sessions");
-    }
+    });
     log::info!("password changed for {}", session.username);
     (200, json!({"ok": true}), None)
 }

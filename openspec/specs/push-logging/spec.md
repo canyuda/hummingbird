@@ -1,0 +1,39 @@
+# push-logging Specification
+
+## Purpose
+
+统一管理推送终态日志的批次归属、摘要截断、保留期限懒清理以及日志与概览统计查询，确保所有落库路径遵循一致的批次与计数口径。
+
+## Requirements
+
+### Requirement: 批次内终态日志统一回填 batch_id
+
+同一次推送调用写入 `push_logs` 的所有终态行（含 `channel missing/disabled` 与正常发送回执）SHALL 统一生成不超过 80 个字符的 `content_brief`，并以本批次首条落库日志的 `id` 作为整批 `batch_id`；异步重试终态各自独立成批，其 `batch_id` 等于自身 `id`。
+
+#### Scenario: 首条绑定渠道已缺失
+
+- **WHEN** 某次推送包含 2 个渠道，第 1 个渠道已删除/停用、第 2 个渠道正常发送成功
+- **THEN** 2 条日志的 `batch_id` 均等于第 1 条日志的 `id`，响应中的 `batch_id` 与之一致
+
+#### Scenario: 全部绑定渠道已缺失
+
+- **WHEN** 某次推送绑定的渠道全部已删除/停用
+- **THEN** 落库的日志 `batch_id` 回填为首条日志 `id`（非 NULL），响应返回该非空 `batch_id`
+
+### Requirement: 单一来源的日志保留期限与懒清理
+
+`log_retention_days` 的默认值（`90` 天）SHALL 仅定义于一处并由设置读取与懒触发清理共用；推送收尾检查距上次清理超过 24 小时时 SHALL 删除早于保留天数的 `push_logs` 记录并更新清理时间标记。
+
+#### Scenario: 默认保留天数清理过期日志
+
+- **WHEN** 数据库未显式设置 `log_retention_days` 且存在创建于 91 天前的推送日志，执行一次推送
+- **THEN** 91 天前的日志被清理，保留天数设置接口同时回显 `"90"`
+
+### Requirement: 统一的日志列表与概览统计口径
+
+`GET /api/messages` SHALL 支持按 `task`、`channel`、`status` 过滤及每页 50 条分页并返回一致的 `total`；`GET /api/overview` SHALL 返回 UTC 口径的今日总数/成功/失败、近 7 天逐日统计、TOP8 渠道分布与 `pending_retries`。
+
+#### Scenario: 过滤后总数一致
+
+- **WHEN** 调用 `GET /api/messages?status=failed&page=1`
+- **THEN** `total` 与符合 `status=failed` 的记录总数完全一致，`messages` 每项含 `retries`

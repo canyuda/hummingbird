@@ -10,8 +10,12 @@ mod auth;
 mod channels;
 mod config;
 mod db;
+mod delivery;
 mod http;
 mod push;
+mod push_log;
+mod retry;
+mod task;
 mod tmpl;
 
 use crate::api_auth::{err, into_response, Resp};
@@ -27,6 +31,7 @@ pub struct AppState {
     pub db: Db,
     pub lockout: auth::Lockout,
     pub cfg: Config,
+    pub sender: Arc<dyn delivery::ChannelSender>,
 }
 
 /// 前端构建产物内嵌进二进制（交付物 = 单个可执行文件，设计 §10）
@@ -53,6 +58,7 @@ fn serve() {
         db: db::init(&cfg.db_path),
         lockout: auth::Lockout::default(),
         cfg: Config::clone(&cfg),
+        sender: Arc::new(delivery::RealChannelSender),
     });
     let server = tiny_http::Server::http(&cfg.bind_addr).expect("bind listen addr");
     log::info!("hummingbird listening on http://{}", cfg.bind_addr);
@@ -69,21 +75,20 @@ fn reset_password() {
     let db = db::init(&cfg.db_path);
     let password = auth::gen_random_string(16);
     let hash = auth::hash_password(&password);
-    let n = db
-        .0
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE users SET password_hash = ?1, must_change_password = 1 WHERE username = 'admin'",
-            [&hash],
-        )
-        .expect("reset admin password");
-    // 安全：重置密码 = 凭证泄露处置，必须同时吊销所有现存会话
-    db.0
-        .lock()
-        .unwrap()
-        .execute("DELETE FROM sessions", [])
-        .expect("purge sessions on password reset");
+    let n = db.with_conn(|conn| {
+        let updated = conn
+            .execute(
+                "UPDATE users SET password_hash = ?1, must_change_password = 1 WHERE username = 'admin'",
+                [&hash],
+            )
+            .expect("reset admin password");
+        if updated > 0 {
+            // 安全：重置密码 = 凭证泄露处置，必须同时吊销所有现存会话
+            conn.execute("DELETE FROM sessions", [])
+                .expect("purge sessions on password reset");
+        }
+        updated
+    });
     if n == 0 {
         eprintln!("no admin user found; run serve once to bootstrap");
         std::process::exit(1);
@@ -150,7 +155,7 @@ fn dispatch(ctx: ReqCtx, state: &Arc<AppState>) -> Response<std::io::Cursor<Vec<
                 _ => err(403, "password_change_required"),
             });
         }
-        return into_response(admin_dispatch(m, path, &ctx, state));
+        return into_response(admin_dispatch(m, path, &ctx, state, &session));
     }
 
     // ---- 内嵌静态前端（非 /api 的 GET 一律回落到 SPA） ----
@@ -161,7 +166,13 @@ fn dispatch(ctx: ReqCtx, state: &Arc<AppState>) -> Response<std::io::Cursor<Vec<
 }
 
 /// 管理端点分发表（已过 session + 首登改密守卫）
-fn admin_dispatch(m: &str, path: &str, ctx: &ReqCtx, state: &Arc<AppState>) -> Resp {
+fn admin_dispatch(
+    m: &str,
+    path: &str,
+    ctx: &ReqCtx,
+    state: &Arc<AppState>,
+    session: &api_auth::Session,
+) -> Resp {
     // 渠道
     if path == "/api/channels" {
         return match m {
@@ -215,7 +226,7 @@ fn admin_dispatch(m: &str, path: &str, ctx: &ReqCtx, state: &Arc<AppState>) -> R
     }
 
     match (m, path) {
-        ("GET", "/api/auth/me") => api_auth::me(state, &api_auth::current_session(state, &ctx.session_token).unwrap()),
+        ("GET", "/api/auth/me") => api_auth::me(state, session),
         ("GET", "/api/overview") => api_admin::overview(state),
         ("GET", "/api/messages") => api_admin::messages_list(state, ctx),
         ("GET", "/api/settings") => api_admin::settings_get(state),

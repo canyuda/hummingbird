@@ -1,0 +1,63 @@
+# task-management Specification
+
+## Purpose
+
+维护任务、模板绑定与任务 token 的完整性与安全不变量，保证创建/更新具备事务原子性与输入校验，避免非法请求导致进程 panic，并统一绑定解析与 token 校验语义。
+
+## Requirements
+
+### Requirement: 原子校验的任务创建与更新
+
+`POST /api/tasks` 与 `PUT /api/tasks/:id` SHALL 在单个数据库事务内校验绑定引用的所有模板与渠道均存在且重试配置合法；引用不存在时 SHALL 返回 400 且不得修改既有任务或绑定数据；任务重名冲突 SHALL 返回 409。
+
+#### Scenario: 更新任务传入不存在的模板 ID
+
+- **WHEN** `PUT /api/tasks/:id` 的 `bindings` 引用了不存在的 `template_id`
+- **THEN** 返回 400 错误，进程不发生 panic/abort，且该任务原有名称、重试配置与旧绑定保持不变
+
+#### Scenario: 更新任务传入重复名称
+
+- **WHEN** `PUT /api/tasks/:id` 将任务名改为已存在的另一任务名
+- **THEN** 返回 409 错误，进程不发生 panic/abort，原任务保持不变
+
+#### Scenario: 更新任务时重试配置越界
+
+- **WHEN** `PUT /api/tasks/:id` 同时修改 `name` 和非法的 `retry.max = 11`
+- **THEN** 返回 400 错误，且 `name` 未被部分写入
+
+### Requirement: 模板更新的唯一约束错误处理
+
+`PUT /api/templates/:id` 修改模板名与他人冲突时 SHALL 返回 409，不得因未处理唯一约束错误而导致进程 panic/abort。
+
+#### Scenario: 更新模板重名
+
+- **WHEN** `PUT /api/templates/:id` 将模板名改为已存在的其他模板名
+- **THEN** 返回 409 错误，原模板名称保持不变
+
+### Requirement: 统一的绑定解析与多绑定省略模板语义
+
+外部推送解析模板与渠道组时 SHALL 使用单一绑定解析语义：引用未绑定模板返回 403；单条请求省略 `template` 且任务恰有 1 条绑定时自动选中该绑定；省略 `template` 且任务存在多条绑定时 SHALL 返回 400 要求显式指定模板。
+
+#### Scenario: 多绑定任务省略 template
+
+- **WHEN** 任务绑定了 2 个以上模板，调用 `POST /api/push` 或 `GET /push/<token>` 且未传 `template`
+- **THEN** 返回 400 明确提示需指定模板（而非 403）
+
+#### Scenario: 单绑定任务省略 template
+
+- **WHEN** 任务恰有 1 条绑定，调用 `POST /api/push` 未传 `template`
+- **THEN** 自动解析并使用该唯一绑定执行推送
+
+#### Scenario: 引用未绑定模板
+
+- **WHEN** 调用方传入存在但未绑定到该任务的模板名或 ID
+- **THEN** 返回 403（`not bound`）且不触发任何发送或重试
+
+### Requirement: 集中的任务 token 生命周期
+
+任务 token 的签发、重生成与校验 SHALL 遵守“库内仅存 SHA-256 哈希、明文仅在创建或重生成响应中返回一次”的安全不变量，重生成后旧 token 立即失效。
+
+#### Scenario: 创建与轮换 token
+
+- **WHEN** 创建任务后调用 `POST /api/tasks/:id/token/regenerate`
+- **THEN** 返回新的 `hb` 前缀 token，列表接口仅暴露 `token_prefix`，旧 token 调用推送返回 401

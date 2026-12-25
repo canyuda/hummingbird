@@ -252,9 +252,9 @@ say "模板删除保护"
 R=$(J -X DELETE $BASE/api/templates/$TPL_ID)
 assert_contains "$R" 'bound by tasks' "被绑定的模板拒绝删除"
 
-say "内存占用（release 构建，设计目标：空闲 < 8MB）"
+say "内存占用（release 构建，设计目标：空闲 < 16MB）"
 cargo build --release 2>/dev/null
-# 口径说明：设计目标"<8MB"指常态空闲。首启会因 bootstrap 的 argon2(m=8MiB)
+# 口径说明：设计目标"<16MB"指常态空闲。首启会因 bootstrap 的 argon2(m=8MiB)
 # 一次性分配抬高 RSS（已声明的瞬时峰值），因此先首启建库、再二启测常态。
 HB_DB_PATH="$TMP/rel.db" HB_PORT=$REL_PORT ./target/release/hummingbird >"$TMP/rel1.log" 2>&1 &
 REL_PID=$!
@@ -265,8 +265,8 @@ REL_PID=$!
 sleep 1.5
 RSS=$(ps -o rss= -p $REL_PID | tr -d ' ')
 echo "  release 常态空闲 RSS: ${RSS}KB（首启含 argon2 峰值，不作为常态指标）"
-if [ -n "$RSS" ] && [ "$RSS" -lt 8192 ]; then
-  ok "常态 RSS < 8MB（${RSS}KB）"
+if [ -n "$RSS" ] && [ "$RSS" -lt 16384 ]; then
+  ok "常态 RSS < 16MB（${RSS}KB）"
 else
   bad "RSS 超标: ${RSS}KB —— release 启动日志："
   sed -n '1,15p' "$TMP/rel1.log" "$TMP/rel2.log" 2>/dev/null

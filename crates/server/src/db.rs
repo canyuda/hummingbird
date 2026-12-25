@@ -4,7 +4,31 @@
 use rusqlite::Connection;
 use std::sync::Mutex;
 
-pub struct Db(pub Mutex<Connection>);
+pub struct Db(Mutex<Connection>);
+
+impl Db {
+    /// 词法短锁访问单连接 SQLite，闭包返回即释放 Mutex（#c7）
+    pub fn with_conn<R>(&self, f: impl FnOnce(&Connection) -> R) -> R {
+        let conn = self.0.lock().unwrap();
+        f(&conn)
+    }
+
+    /// 单锁事务封装：闭包返回 Ok 自动提交，返回 Err 自动回滚
+    pub fn with_tx<R, E>(&self, f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<R, E>) -> Result<R, E> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction().expect("begin sqlite tx");
+        let res = f(&tx);
+        if res.is_ok() {
+            tx.commit().expect("commit sqlite tx");
+        }
+        res
+    }
+
+    #[cfg(test)]
+    pub fn is_unlocked(&self) -> bool {
+        self.0.try_lock().is_ok()
+    }
+}
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
@@ -54,8 +78,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     token_hash         TEXT NOT NULL UNIQUE,
     token_prefix       TEXT NOT NULL,
     token_last_used_at TEXT,
-    -- 失败重试配置快照（openspec add-push-retry；默认值须与 push::RETRY_DEFAULT_JSON 一致）
-    retry_json         TEXT NOT NULL DEFAULT '{"enabled":true,"max":3,"mode":"sync","base_ms":1000}',
+    -- 失败重试配置快照（openspec add-push-retry；默认值由 retry::DEFAULT_JSON 单一来源注入）
+    retry_json         TEXT NOT NULL DEFAULT '__RETRY_DEFAULT__',
     created_at         TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at         TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (user_id, name)
@@ -121,7 +145,8 @@ pub fn init(db_path: &str) -> Db {
     conn.pragma_update(None, "cache_size", -512).expect("cache_size"); // 页缓存压到 512KB
     conn.pragma_update(None, "mmap_size", 67_108_864).expect("mmap_size"); // 64MB mmap：页可被系统回收，不占堆
     conn.pragma_update(None, "foreign_keys", "ON").expect("foreign_keys");
-    conn.execute_batch(SCHEMA).expect("apply schema");
+    conn.execute_batch(&SCHEMA.replace("__RETRY_DEFAULT__", crate::retry::DEFAULT_JSON))
+        .expect("apply schema");
     migrate_columns(&conn);
 
     let user_count: i64 = conn
@@ -160,15 +185,46 @@ fn migrate_columns(conn: &Connection) {
             .unwrap_or(false)
     };
     if !has_col("tasks", "retry_json") {
-        // 默认值与 SCHEMA 内 tasks.retry_json 一致
-        conn.execute_batch(
-            "ALTER TABLE tasks ADD COLUMN retry_json TEXT NOT NULL
-             DEFAULT '{\"enabled\":true,\"max\":3,\"mode\":\"sync\",\"base_ms\":1000}'",
-        )
-        .expect("migrate tasks.retry_json");
+        // 默认值引用 retry::DEFAULT_JSON（单一来源）
+        let ddl = format!(
+            "ALTER TABLE tasks ADD COLUMN retry_json TEXT NOT NULL DEFAULT '{}'",
+            crate::retry::DEFAULT_JSON
+        );
+        conn.execute_batch(&ddl).expect("migrate tasks.retry_json");
     }
     if !has_col("push_logs", "retries") {
         conn.execute_batch("ALTER TABLE push_logs ADD COLUMN retries INTEGER NOT NULL DEFAULT 0")
             .expect("migrate push_logs.retries");
+    }
+}
+
+#[cfg(test)]
+pub struct TempDb {
+    pub db: Db,
+    path: std::path::PathBuf,
+}
+
+#[cfg(test)]
+impl TempDb {
+    pub fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "hb-{tag}-{}-{}.db",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let db = init(path.to_str().unwrap());
+        Self { db, path }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(format!("{}-wal", self.path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", self.path.display()));
     }
 }

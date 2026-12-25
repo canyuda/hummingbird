@@ -1,0 +1,398 @@
+// 推送日志与批次 module（#c3）：统一批次终态写入、80 字摘要、首行 batch_id 回填、
+// 默认 90 天保留懒清理，以及管理台日志列表/概览查询口径。
+
+use crate::db::Db;
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+
+/// 单一来源的日志保留天数默认值（settings 读取与懒清理共用）
+pub const DEFAULT_RETENTION_DAYS: i64 = 90;
+pub const DEFAULT_RETENTION_DAYS_STR: &str = "90";
+
+/// 一条待写入 push_logs 的终态记录
+pub struct LogEntry<'a> {
+    pub task_id: i64,
+    pub template_id: i64,
+    pub channel_id: i64,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub ok: bool,
+    pub via_proxy: bool,
+    pub error: Option<&'a str>,
+    pub cost_ms: u64,
+    pub retries: i64,
+}
+
+fn content_brief(body: &str) -> String {
+    body.chars().take(80).collect()
+}
+
+fn insert_log_row(conn: &Connection, batch_id: Option<i64>, entry: &LogEntry<'_>) -> i64 {
+    let brief = content_brief(entry.body);
+    conn.execute(
+        "INSERT INTO push_logs (user_id, task_id, template_id, batch_id, channel_id,
+                                title, content_brief, status, via_proxy, error, cost_ms, retries)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            entry.task_id,
+            entry.template_id,
+            batch_id,
+            entry.channel_id,
+            entry.title,
+            brief,
+            if entry.ok { "ok" } else { "failed" },
+            entry.via_proxy as i64,
+            entry.error,
+            entry.cost_ms as i64,
+            entry.retries,
+        ],
+    )
+    .expect("insert push_log");
+    conn.last_insert_rowid()
+}
+
+/// 同一次推送调用内的批次日志记录器：首条落库行（含渠道缺失）自动回填为 batch_id
+#[derive(Default)]
+pub struct BatchRecorder {
+    batch_id: Option<i64>,
+}
+
+impl BatchRecorder {
+    pub fn new() -> Self {
+        Self { batch_id: None }
+    }
+
+    pub fn batch_id(&self) -> Option<i64> {
+        self.batch_id
+    }
+
+    pub fn record(&mut self, db: &Db, entry: LogEntry<'_>) -> i64 {
+        db.with_conn(|conn| {
+            let id = insert_log_row(conn, self.batch_id, &entry);
+            if self.batch_id.is_none() {
+                self.batch_id = Some(id);
+                // 首行插入时批次键还未知，这里回填，确保单发与首条渠道缺失都满足 batch_id == id
+                conn.execute("UPDATE push_logs SET batch_id = ?1 WHERE id = ?1", params![id])
+                    .expect("backfill batch_id");
+            }
+            id
+        })
+    }
+}
+
+/// 异步重试终态出队 + 写入独立批次日志（单事务内完成，batch_id 回填为自身 id；提案 D9）
+pub fn finalize_retry_log(db: &Db, queue_row_id: i64, entry: LogEntry<'_>) {
+    let _: Result<(), ()> = db.with_tx(|tx| {
+        tx.execute("DELETE FROM retry_queue WHERE id = ?1", params![queue_row_id])
+            .expect("dequeue retry");
+        let id = insert_log_row(tx, None, &entry);
+        tx.execute("UPDATE push_logs SET batch_id = ?1 WHERE id = ?1", params![id])
+            .expect("backfill batch_id");
+        Ok(())
+    });
+}
+
+/// 日志懒清理：距上次清理超过 24h 才执行一次（无常驻后台线程，设计 §3）
+pub fn maybe_cleanup(db: &Db) {
+    db.with_conn(|conn| {
+        let last: Option<String> = conn
+            .query_row("SELECT value FROM settings WHERE key = 'last_cleanup_at'", [], |r| r.get(0))
+            .ok();
+        let due = last
+            .map(|l| {
+                conn.query_row(
+                    "SELECT datetime(?) < datetime('now', '-1 day')",
+                    params![l],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(1)
+                    == 1
+            })
+            .unwrap_or(true);
+        if !due {
+            return;
+        }
+        let days: i64 = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'log_retention_days'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_RETENTION_DAYS);
+        let deleted = conn
+            .execute(
+                "DELETE FROM push_logs WHERE created_at < datetime('now', ?1)",
+                params![format!("-{days} days")],
+            )
+            .unwrap_or(0);
+        if deleted > 0 {
+            log::info!("cleanup: pruned {deleted} push_logs older than {days} days");
+        }
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('last_cleanup_at', datetime('now'))
+             ON CONFLICT(key) DO UPDATE SET value = datetime('now')",
+            [],
+        )
+        .ok();
+    });
+}
+
+/// 推送日志查询：分页（每页 50），支持 task/status/channel 过滤，total 与 WHERE 口径一致
+pub fn list_messages(db: &Db, query: &str) -> Value {
+    let pairs: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let page: u32 = pairs
+        .iter()
+        .find(|(k, _)| k == "page")
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(1);
+
+    let mut where_sql = String::new();
+    let mut args: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+    for (k, v) in &pairs {
+        match k.as_str() {
+            "task" => {
+                where_sql.push_str(&format!(" AND p.task_id = ?{}", args.len() + 1));
+                args.push(Box::new(v.parse::<i64>().unwrap_or(0)));
+            }
+            "channel" => {
+                where_sql.push_str(&format!(" AND p.channel_id = ?{}", args.len() + 1));
+                args.push(Box::new(v.parse::<i64>().unwrap_or(0)));
+            }
+            "status" => {
+                where_sql.push_str(&format!(" AND p.status = ?{}", args.len() + 1));
+                args.push(Box::new(v.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    let from_where = format!(
+        "FROM push_logs p
+         LEFT JOIN tasks t ON t.id = p.task_id
+         LEFT JOIN channels c ON c.id = p.channel_id
+         WHERE 1=1{where_sql}"
+    );
+    let count_sql = format!("SELECT COUNT(*) {from_where}");
+    let list_sql = format!(
+        "SELECT p.id, p.batch_id, p.title, p.content_brief, p.status, p.via_proxy, p.error,
+                p.cost_ms, p.created_at, p.task_id, p.template_id, p.channel_id,
+                t.name, c.name, p.retries
+         {from_where}
+         ORDER BY p.id DESC LIMIT 50 OFFSET {}",
+        (page.max(1) - 1) * 50
+    );
+
+    db.with_conn(|conn| {
+        let total: i64 = conn
+            .query_row(&count_sql, rusqlite::params_from_iter(args.iter()), |r| r.get(0))
+            .unwrap_or(0);
+        let mut stmt = conn.prepare(&list_sql).unwrap();
+        let rows: Vec<Value> = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "batch_id": r.get::<_, Option<i64>>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "content_brief": r.get::<_, String>(3)?,
+                    "status": r.get::<_, String>(4)?,
+                    "via_proxy": r.get::<_, i64>(5)? != 0,
+                    "error": r.get::<_, Option<String>>(6)?,
+                    "cost_ms": r.get::<_, i64>(7)?,
+                    "created_at": r.get::<_, String>(8)?,
+                    "task": r.get::<_, Option<String>>(12)?,
+                    "template_id": r.get::<_, Option<i64>>(10)?,
+                    "channel": r.get::<_, Option<String>>(13)?,
+                    "retries": r.get::<_, i64>(14)?,
+                }))
+            })
+            .unwrap()
+            .flatten()
+            .collect();
+        json!({"messages": rows, "total": total, "page": page})
+    })
+}
+
+/// 概览统计（UTC 口径）：今日总数/成功/失败、近 7 天逐日与渠道分布 TOP8、待重试计数
+pub fn overview(db: &Db) -> Value {
+    db.with_conn(|conn| {
+        let (total, ok): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END)
+                 FROM push_logs WHERE created_at >= date('now')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1).unwrap_or(0))),
+            )
+            .unwrap();
+        let channels: i64 =
+            conn.query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0)).unwrap();
+        let tasks: i64 = conn.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0)).unwrap();
+        let pending_retries: i64 =
+            conn.query_row("SELECT COUNT(*) FROM retry_queue", [], |r| r.get(0)).unwrap();
+
+        let mut days7 = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT date(created_at) d, COUNT(*), SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END)
+                     FROM push_logs
+                     WHERE created_at >= date('now', '-6 days', 'start of day')
+                     GROUP BY d ORDER BY d",
+                )
+                .unwrap();
+            for row in stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "date": r.get::<_, String>(0)?,
+                        "total": r.get::<_, i64>(1)?,
+                        "ok": r.get::<_, i64>(2)?,
+                    }))
+                })
+                .unwrap()
+            {
+                days7.push(row.unwrap());
+            }
+        }
+
+        let mut channels7 = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT COALESCE(c.name, '未知') name, COUNT(*) n
+                     FROM push_logs p LEFT JOIN channels c ON c.id = p.channel_id
+                     WHERE p.created_at >= date('now', '-6 days', 'start of day')
+                     GROUP BY p.channel_id ORDER BY n DESC LIMIT 8",
+                )
+                .unwrap();
+            for row in stmt
+                .query_map([], |r| {
+                    Ok(json!({"name": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)?}))
+                })
+                .unwrap()
+            {
+                channels7.push(row.unwrap());
+            }
+        }
+
+        json!({
+            "today_total": total,
+            "today_ok": ok,
+            "today_failed": total - ok,
+            "channels": channels,
+            "tasks": tasks,
+            "days7": days7,
+            "channels7": channels7,
+            "pending_retries": pending_retries,
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::TempDb;
+
+    fn sample_entry<'a>(channel_id: i64, ok: bool, error: Option<&'a str>, retries: i64) -> LogEntry<'a> {
+        LogEntry {
+            task_id: 1,
+            template_id: 1,
+            channel_id,
+            title: "t",
+            body: "b",
+            ok,
+            via_proxy: false,
+            error,
+            cost_ms: 12,
+            retries,
+        }
+    }
+
+    #[test]
+    fn batch_recorder_backfills_first_missing_channel_and_subsequent_rows() {
+        let tmp = TempDb::new("push-log-batch");
+        let mut rec = BatchRecorder::new();
+        let first = rec.record(&tmp.db, sample_entry(99, false, Some("channel missing/disabled"), 0));
+        let second = rec.record(&tmp.db, sample_entry(1, true, None, 1));
+        assert_eq!(rec.batch_id(), Some(first));
+
+        let rows: Vec<(i64, Option<i64>, String)> = tmp.db.with_conn(|conn| {
+            conn.prepare("SELECT id, batch_id, status FROM push_logs ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .flatten()
+                .collect()
+        });
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], (first, Some(first), "failed".into()));
+        assert_eq!(rows[1], (second, Some(first), "ok".into()));
+    }
+
+    #[test]
+    fn batch_recorder_all_missing_still_sets_non_null_batch_id() {
+        let tmp = TempDb::new("push-log-all-missing");
+        let mut rec = BatchRecorder::new();
+        let first = rec.record(&tmp.db, sample_entry(10, false, Some("channel missing/disabled"), 0));
+        rec.record(&tmp.db, sample_entry(11, false, Some("channel missing/disabled"), 0));
+        assert_eq!(rec.batch_id(), Some(first));
+
+        let nulls: i64 = tmp.db.with_conn(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM push_logs WHERE batch_id IS NULL", [], |r| r.get(0))
+                .unwrap()
+        });
+        assert_eq!(nulls, 0);
+    }
+
+    #[test]
+    fn maybe_cleanup_prunes_older_than_default_90_days() {
+        let tmp = TempDb::new("push-log-cleanup");
+        tmp.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO push_logs (user_id, task_id, template_id, batch_id, channel_id,
+                                        title, content_brief, status, created_at)
+                 VALUES (1, 1, 1, 1, 1, 'old', 'b', 'ok', datetime('now', '-91 days'))",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO push_logs (user_id, task_id, template_id, batch_id, channel_id,
+                                        title, content_brief, status, created_at)
+                 VALUES (1, 1, 1, 2, 1, 'recent', 'b', 'ok', datetime('now', '-10 days'))",
+                [],
+            )
+            .unwrap();
+        });
+        maybe_cleanup(&tmp.db);
+        let titles: Vec<String> = tmp.db.with_conn(|conn| {
+            conn.prepare("SELECT title FROM push_logs")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .flatten()
+                .collect()
+        });
+        assert_eq!(titles, vec!["recent"]);
+    }
+
+    #[test]
+    fn list_messages_filters_and_overview_counts_match() {
+        let tmp = TempDb::new("push-log-query");
+        let mut rec = BatchRecorder::new();
+        rec.record(&tmp.db, sample_entry(1, true, None, 0));
+        rec.record(&tmp.db, sample_entry(2, false, Some("boom"), 2));
+
+        let failed = list_messages(&tmp.db, "status=failed&page=1");
+        assert_eq!(failed["total"], 1);
+        assert_eq!(failed["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(failed["messages"][0]["retries"], 2);
+
+        let ov = overview(&tmp.db);
+        assert_eq!(ov["today_total"], 2);
+        assert_eq!(ov["today_ok"], 1);
+        assert_eq!(ov["today_failed"], 1);
+        assert_eq!(ov["pending_retries"], 0);
+    }
+}

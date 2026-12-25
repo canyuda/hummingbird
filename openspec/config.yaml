@@ -1,13 +1,10 @@
 schema: spec-driven
 
-# Project context (optional)
-# This is shown to AI when creating artifacts.
-# Add your tech stack, conventions, style guides, domain knowledge, etc.
-# Example:
-#   context: |
-#     Tech stack: TypeScript, React, Node.js
-#     We use conventional commits
-#     Domain: e-commerce platform
+context: |
+  技术栈：Rust 同步栈（tiny_http + std 线程 + ureq + rusqlite，严禁引入 tokio/async 运行时、ORM 或连接池），单二进制内嵌 Vue3 管理台（web/dist 入库）。
+  资源预算：常态空闲 RSS < 16 MB、release 二进制 < 20 MB（实务目标 ~7 MB 内；当前实测 7.5–7.7 MB / 3.0–3.53 MB）、冷启动 < 1 s；允许在预算内引入轻量纯同步依赖，新增依赖须对照预算论证。
+  架构约束：SQLite 单连接 + Mutex；默认无常驻线程，必要时允许至多 1 条轻量单定时线程（准时异步重试/失联检测等）；路由集中在 main.rs dispatch；任务 token 仅存 SHA-256 哈希，调用方不能指定渠道，渠道凭据响应脱敏。
+  参考文档：纯领域术语见根目录 CONTEXT.md；详细设计见 docs/自研消息网关设计文档.md（v0.11）。
 
 # Per-artifact rules (optional)
 # Add custom rules for specific artifacts.

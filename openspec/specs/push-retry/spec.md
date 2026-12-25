@@ -1,6 +1,10 @@
 # push-retry 能力规格
 
-> 基线规格（源自变更 add-push-retry，2026-11-16 归档）。
+> 基线规格（源自变更 add-push-retry，2026-11-16 归档；已合并 deepen-server-modules 变更）。
+
+## Purpose
+
+定义任务级消息推送失败自动重试能力，涵盖规范化重试配置、发送前确定性失败拦截、同步指数退避与异步落库懒触发 drain，以及终态日志与统计一致性约束。
 
 ## Requirements
 
@@ -8,12 +12,13 @@
 
 任务 SHALL 支持重试配置 `retry_json`，字段：`enabled`（bool，默认 true）、`max`（重试次数，
 默认 3，不含首发）、`mode`（`sync` | `async`，默认 `sync`）、`base_ms`（退避基数，默认 1000）。
-任务创建/更新接口 SHALL 接受并回传该配置；未指定时取默认值。
+任务创建/更新接口 SHALL 接受并回传规范化后的完整重试配置；未指定字段或存量库存在缺省/坏数据时，
+`GET /api/tasks` SHALL 回传补齐默认值的规范化对象，而非空对象 `{}`。
 
 #### Scenario: 创建任务携带重试配置
 
 - **WHEN** `POST /api/tasks` 携带 `"retry":{"enabled":true,"max":5,"mode":"async","base_ms":2000}`
-- **THEN** 创建成功，`GET /api/tasks` 回传该配置
+- **THEN** 创建成功，`GET /api/tasks` 回传该规范化配置
 
 #### Scenario: 非法参数被拒（fail fast）
 
@@ -24,6 +29,11 @@
 
 - **WHEN** 使用无 `retry_json` 列的旧数据库启动新版本
 - **THEN** 自动迁移加列，旧任务取默认配置（sync / 3 次 / 1s），推送行为不变
+
+#### Scenario: 缺省或损坏 retry_json 回退为规范化对象
+
+- **WHEN** 某任务 `retry_json` 为损坏 JSON 或仅包含部分字段
+- **THEN** `GET /api/tasks` 始终回传补齐默认值的完整规范化对象（`enabled:true`、`max:3`、`mode:"sync"`、`base_ms:1000`），推送行为不受影响
 
 ### Requirement: 发送前确定性失败不重试
 
@@ -67,7 +77,7 @@
 #### Scenario: 队列滞留过期
 
 - **WHEN** 队列条目 `created_at` 距今超过 1 小时
-- **THEN** drain 将其判为终态失败（`error = retry expired`）出队，不再发送
+- **THEN** drain 将其判为终态失败（`error = retry expired`）出队，不再发送，终态日志记录真实已重试次数 `retries = attempts - 1`（首发后未重试过即过期时为 `0`，已重试 1 次后过期时为 `1`）
 
 #### Scenario: 任务禁用与删除
 
@@ -90,3 +100,26 @@
 
 - **WHEN** 一条消息异步重试后成功
 - **THEN** 概览统计（今日总数/成功）对该消息×渠道只计 1 次
+
+### Requirement: 失败重试状态转移一致性
+
+系统 SHALL 对同步与异步重试使用一致的退避与终止判定规则：第 `n` 次重试等待 `base_ms × 2^(n-1)`，累计尝试达 `max + 1` 次后判为终态失败并记录 `retries = max`。
+
+#### Scenario: 首次重试前即达上限
+
+- **WHEN** 任务配置 `max = 1`，首发失败且第 1 次重试仍失败
+- **THEN** 状态转移判为终态失败，不再等待下一次退避，记录 `retries = 1`
+
+#### Scenario: 尚有重试额度时继续等待
+
+- **WHEN** 任务配置 `max = 3`，已尝试 2 次（含首发）仍失败
+- **THEN** 状态转移判为继续等待第 2 次重试，退避时间为 `base_ms × 2`
+
+### Requirement: 离线验证同步与异步重试成功路径
+
+在不启动外部 HTTP 服务或依赖公网的前提下，系统 SHALL 支持通过注入测试替身驱动同步重试成功、同步重试耗尽、异步入队后 drain 成功以及并发占位跳过等行为断言。
+
+#### Scenario: 注入前两次失败第三次成功的替身
+
+- **WHEN** 离线测试向系统注入前 2 次返回失败、第 3 次返回成功的发送替身并触发推送
+- **THEN** 同步模式下断言最终 `status:"ok"` 且 `retries:2`，异步模式下断言首响 `status:"retrying"` 且 drain 后落库终态 `ok`、`retries:2`

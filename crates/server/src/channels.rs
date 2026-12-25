@@ -41,6 +41,114 @@ pub const CHANNEL_TYPES: &[&str] = &[
 ];
 
 // ---------------------------------------------------------------------------
+// 敏感字段声明与成对脱敏 / 还原（#c5）：与渠道字段解析同处单一 module
+// ---------------------------------------------------------------------------
+
+/// 各渠道需要整字段脱敏为 "***" 的密钥字段（已移除未使用的死字段）
+fn secret_keys(channel_type: &str) -> &'static [&'static str] {
+    match channel_type {
+        "dingtalk_bot" | "wecom_app" | "feishu_bot" => &["secret"],
+        "telegram" => &["bot_token"],
+        "bark" => &["key"],
+        _ => &[],
+    }
+}
+
+/// 各渠道需要保留基础路径、将查询串脱敏为 "?***" 的 URL 字段
+fn url_query_keys(channel_type: &str) -> &'static [&'static str] {
+    match channel_type {
+        "dingtalk_bot" | "wecom_bot" | "feishu_bot" => &["webhook"],
+        "webhook" => &["url"],
+        _ => &[],
+    }
+}
+
+/// 拆分代理 URL 中的认证信息：`scheme://userinfo@host...` → (scheme://, userinfo, host...)
+/// 在 `://` 后第一个 `/` 之前取最后一个 `@`，支持密码中包含 `@`。
+fn split_proxy_userinfo(url: &str) -> Option<(&str, &str, &str)> {
+    let scheme_idx = url.find("://")?;
+    let scheme_prefix = &url[..scheme_idx + 3];
+    let rest = &url[scheme_idx + 3..];
+    let auth_end = rest.find('/').unwrap_or(rest.len());
+    let at = rest[..auth_end].rfind('@')?;
+    let userinfo = &rest[..at];
+    let host_and_rest = &rest[at + 1..];
+    Some((scheme_prefix, userinfo, host_and_rest))
+}
+
+/// 渠道配置脱敏：GET 列表/详情时对敏感密钥、URL 查询串及 proxy 凭据打码（设计 §6）
+pub fn mask_config(channel_type: &str, config: &Value) -> Value {
+    let mut masked = config.clone();
+    if let Some(obj) = masked.as_object_mut() {
+        for k in secret_keys(channel_type) {
+            if obj.get(*k).map(|v| !v.is_null()).unwrap_or(false) {
+                obj.insert((*k).to_string(), json!("***"));
+            }
+        }
+        for k in url_query_keys(channel_type) {
+            if let Some(url) = obj.get(*k).and_then(Value::as_str).map(str::to_string) {
+                if let Some((base, _)) = url.split_once('?') {
+                    obj.insert((*k).to_string(), json!(format!("{base}?***")));
+                }
+            }
+        }
+        if let Some(proxy) = obj.get("proxy").and_then(Value::as_str).map(str::to_string) {
+            if let Some((scheme, _, host_rest)) = split_proxy_userinfo(&proxy) {
+                obj.insert("proxy".to_string(), json!(format!("{scheme}***@{host_rest}")));
+            }
+        }
+    }
+    masked
+}
+
+/// 脱敏占位符对称还原：
+/// - 纯密钥 `"***"` 还原旧值（旧值不存在则移除占位符）；
+/// - URL `?***` 仅在基础路径（`?` 之前）与旧值一致时还原原查询串；
+/// - `proxy` `scheme://***@host` 仅在 scheme 与 host 部分与旧值一致时还原原凭据。
+pub fn restore_masked_config(channel_type: &str, new_config: &Value, old_config: &Value) -> Value {
+    let mut merged = new_config.clone();
+    if let Some(new_obj) = merged.as_object_mut() {
+        for k in secret_keys(channel_type) {
+            if new_obj.get(*k).and_then(Value::as_str) == Some("***") {
+                match old_config.get(*k) {
+                    Some(v) if !v.is_null() => {
+                        new_obj.insert((*k).to_string(), v.clone());
+                    }
+                    _ => {
+                        new_obj.remove(*k);
+                    }
+                }
+            }
+        }
+        for k in url_query_keys(channel_type) {
+            let new_url = new_obj.get(*k).and_then(Value::as_str).map(str::to_string);
+            if let Some(new_base) = new_url.as_deref().and_then(|s| s.strip_suffix("?***")) {
+                if let Some(old_url) = old_config.get(*k).and_then(Value::as_str) {
+                    if let Some((old_base, _)) = old_url.split_once('?') {
+                        if old_base == new_base {
+                            new_obj.insert((*k).to_string(), json!(old_url));
+                        }
+                    }
+                }
+            }
+        }
+        let new_proxy = new_obj.get("proxy").and_then(Value::as_str).map(str::to_string);
+        if let Some(new_p) = new_proxy.as_deref() {
+            if let Some((ns, "***", nh)) = split_proxy_userinfo(new_p) {
+                if let Some(old_p) = old_config.get("proxy").and_then(Value::as_str) {
+                    if let Some((os, _, oh)) = split_proxy_userinfo(old_p) {
+                        if ns == os && nh == oh {
+                            new_obj.insert("proxy".to_string(), json!(old_p));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    merged
+}
+
+// ---------------------------------------------------------------------------
 // Agent 缓存：按 proxy URL 复用连接（keep-alive），避免每次推送重建 TLS 会话
 // ---------------------------------------------------------------------------
 
@@ -348,5 +456,65 @@ mod tests {
         // HMAC-SHA256("key", "msg") 的 base64 —— 固定向量防算法回归
         let out = hmac_sha256_b64("key", "msg");
         assert_eq!(out.len(), 44);
+    }
+
+    #[test]
+    fn mask_and_restore_all_eight_channel_types() {
+        let cases = [
+            ("dingtalk_bot", json!({"webhook": "https://oapi.dingtalk.com/robot/send?access_token=tok1", "secret": "SEC1"})),
+            ("wecom_bot", json!({"webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k1"})),
+            ("wecom_app", json!({"corpid": "ww1", "secret": "sec-app", "agentid": "100"})),
+            ("feishu_bot", json!({"webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/abc?k=1", "secret": "fs-sec"})),
+            ("telegram", json!({"bot_token": "123:ABC", "chat_id": "99", "proxy": "http://u:p@127.0.0.1:7890"})),
+            ("bark", json!({"key": "dev-key", "server": "https://api.day.app"})),
+            ("ntfy", json!({"topic": "alerts", "server": "https://ntfy.sh"})),
+            ("webhook", json!({"url": "https://example.com/hook?token=xyz", "proxy": "socks5://alice:p@ss@127.0.0.1:7891/path"})),
+        ];
+        for (ctype, orig) in cases {
+            let masked = mask_config(ctype, &orig);
+            // 脱敏结果不应包含敏感明文
+            for k in secret_keys(ctype) {
+                assert_eq!(masked[*k], "***", "{ctype}.{k} should be masked");
+            }
+            for k in url_query_keys(ctype) {
+                let s = masked[*k].as_str().unwrap();
+                assert!(s.ends_with("?***"), "{ctype}.{k} should mask query: {s}");
+            }
+            if orig.get("proxy").is_some() {
+                let p = masked["proxy"].as_str().unwrap();
+                assert!(p.contains("://***@"), "{ctype}.proxy should mask userinfo: {p}");
+                assert!(!p.contains("alice") && !p.contains("u:p"), "{ctype}.proxy leaked credentials");
+            }
+            // 原样回写 → 完整还原原值
+            let restored = restore_masked_config(ctype, &masked, &orig);
+            assert_eq!(restored, orig, "{ctype} round-trip restore failed");
+        }
+    }
+
+    #[test]
+    fn webhook_url_and_proxy_base_change_do_not_restore_old_values() {
+        let old = json!({
+            "webhook": "https://old.example/hook?key=abc",
+            "proxy": "http://alice:s3cr3t@127.0.0.1:7890",
+        });
+        let edited = json!({
+            "webhook": "https://new.example/hook?***",
+            "proxy": "http://***@10.0.0.2:7890",
+        });
+        let out = restore_masked_config("feishu_bot", &edited, &old);
+        assert_eq!(out["webhook"], "https://new.example/hook?***");
+        assert_eq!(out["proxy"], "http://***@10.0.0.2:7890");
+    }
+
+    #[test]
+    fn plain_urls_and_proxies_untouched_and_missing_secret_removed() {
+        let cfg = json!({
+            "url": "http://127.0.0.1:18981/hook",
+            "proxy": "http://127.0.0.1:7890",
+        });
+        assert_eq!(mask_config("webhook", &cfg), cfg);
+
+        let restored = restore_masked_config("feishu_bot", &json!({"secret": "***"}), &json!({}));
+        assert!(restored.get("secret").is_none());
     }
 }

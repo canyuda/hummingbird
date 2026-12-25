@@ -189,7 +189,7 @@ const delTemplate = (t) => askConfirm('删除模板',
 /* ---------------- 任务 ---------------- */
 const tasks = ref([])
 const taskForm = reactive({ id: null, name: '', bindings: [], retry: { enabled: true, max: 3, mode: 'sync', base_ms: 1000 } })
-const RETRY_DEFAULT = { enabled: true, max: 3, mode: 'sync', base_ms: 1000 } // 与后端 push::RETRY_DEFAULT_JSON 一致
+const RETRY_DEFAULT = { enabled: true, max: 3, mode: 'sync', base_ms: 1000 } // 仅用于新增任务表单初始值；列表接口已由后端 RetryPolicy 规范化
 const newTaskToken = ref('')
 const loadTasks = () => api('GET', '/api/tasks').then((r) => (tasks.value = r.tasks))
 const openTaskNew = () => {
@@ -203,7 +203,7 @@ const editTask = (t) => {
   Object.assign(taskForm, {
     id: t.id, name: t.name,
     bindings: t.bindings.map((b) => ({ template_id: b.template_id, channel_ids: [...b.channel_ids] })),
-    retry: { ...RETRY_DEFAULT, ...(t.retry || {}) }, // 旧任务无 retry 时取默认
+    retry: { ...t.retry }, // 后端 GET /api/tasks 始终回传规范化 retry 对象
   })
   modal.value = 'task'
 }
@@ -612,6 +612,9 @@ onMounted(async () => {
           <label class="field full">代理（可选，Telegram 等境外渠道需要）
             <input v-model="chForm.proxy" placeholder="http://127.0.0.1:7890 或 socks5://…" />
           </label>
+          <p v-if="chForm.id" class="muted full" style="margin:0;font-size:12px">
+            保留 <code>***</code>、<code>?***</code> 或 <code>scheme://***@host</code> 将维持原凭据（URL 与代理需基础地址未变）。
+          </p>
           <div class="field full spread" style="flex-direction:row;align-items:center">
             <span style="font-size:13px;color:var(--text)">启用该渠道</span>
             <label class="switch"><input type="checkbox" v-model="chForm.enabled"><i></i></label>
