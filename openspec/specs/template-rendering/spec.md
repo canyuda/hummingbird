@@ -15,14 +15,33 @@
 - **WHEN** 模板定义 `host` 默认值为 `"pi"`、`status` 默认值为 `"ok"`，调用方仅传 `{"host": "mac"}`
 - **THEN** 渲染预览、推送与任务测试均得到 `host = "mac"`、`status = "ok"`
 
-### Requirement: 保留纯字符串变量渲染契约
+### Requirement: Jinja2 完整 JSON 变量渲染与语法支持
 
-模板占位符 `{{key}}` SHALL 仅替换字符串类型的值；缺失键或非字符串 JSON 值（如数字、布尔值）SHALL 继续渲染为空串，未闭合 `{{` 保持原样。
+模板渲染 SHALL 支持完整 JSON 类型变量（字符串、数字、布尔值、数组与嵌套对象）以及 Jinja2 语法（点路径取值、条件分支 `if` 与循环 `for`）；缺失键仍渲染为空串，既有 `{{var}}` 写法保持兼容，非法模板语法 SHALL 返回明确错误（400）。
 
-#### Scenario: 非字符串变量渲染为空串
+#### Scenario: 渲染 Alertmanager 风格数组与数字变量
 
-- **WHEN** 调用方传入 `{"n": 42, "flag": true}` 渲染 `"{{n}}-{{flag}}"`
-- **THEN** 输出 `"-"`，保持现有字符串变量契约不变
+- **WHEN** 模板包含 `{% for a in alerts %}[{{ a.labels.severity }}] {{ a.labels.alertname }}{% endfor %} 共{{ count }}条`，传入 `{"alerts": [{"labels": {"severity": "critical", "alertname": "DiskFull"}}], "count": 1}`
+- **THEN** 渲染输出 `[critical] DiskFull 共1条`
+
+#### Scenario: 缺失变量与既有简单模板兼容
+
+- **WHEN** 模板为 `{{host}}-{{missing}}` 且变量仅含 `{"host": "pi"}`
+- **THEN** 渲染输出 `pi-`，缺失键仍为空串
+
+#### Scenario: 创建或更新非法语法模板被拒
+
+- **WHEN** 提交包含未闭合语法标签（如 `{% if x %}`）的模板进行保存或预览
+- **THEN** 返回 400 与明确语法错误提示
+
+### Requirement: 模板格式（text / markdown）
+
+模板 SHALL 支持 `format` 字段（`text` | `markdown`，默认 `text`），并在创建、更新、列表与投递渲染结果中透传该格式供渠道选择原生协议或优雅降级。
+
+#### Scenario: 创建并读取 Markdown 模板
+
+- **WHEN** 调用 `POST /api/templates` 创建 `format: "markdown"` 的模板并查询 `GET /api/templates`
+- **THEN** 模板列表回传 `format: "markdown"`，未显式传入时默认 `"text"`
 
 ### Requirement: 统一的渲染后 64KB 体积上限判定
 

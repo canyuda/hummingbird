@@ -15,6 +15,7 @@ pub struct ReqCtx {
     pub user_agent: String,
     pub session_token: Option<String>,
     pub bearer_token: Option<String>,
+    pub has_xhr_header: bool,
 }
 
 /// 把请求消费为上下文对象；请求体存在时解析为 JSON（非法 JSON 记为 Null）。
@@ -31,6 +32,7 @@ pub fn take_ctx(req: &mut Request) -> ReqCtx {
     let mut user_agent = String::new();
     let mut session_token = None;
     let mut bearer_token = None;
+    let mut has_xhr_header = false;
     for h in req.headers() {
         if h.field.equiv("User-Agent") {
             user_agent = h.value.as_str().to_string();
@@ -39,6 +41,8 @@ pub fn take_ctx(req: &mut Request) -> ReqCtx {
         } else if h.field.equiv("Authorization") {
             let v = h.value.as_str();
             bearer_token = v.strip_prefix("Bearer ").map(|t| t.trim().to_string());
+        } else if h.field.equiv("X-Requested-With") {
+            has_xhr_header = !h.value.as_str().trim().is_empty();
         }
     }
     let mut raw = Vec::new();
@@ -57,6 +61,7 @@ pub fn take_ctx(req: &mut Request) -> ReqCtx {
         user_agent,
         session_token,
         bearer_token,
+        has_xhr_header,
     }
 }
 

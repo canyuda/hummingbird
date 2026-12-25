@@ -97,3 +97,30 @@ impl Lockout {
         map.remove(&format!("i:{ip}"));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lockout_locks_after_five_failures_and_resets_on_success() {
+        let lockout = Lockout::default();
+        for _ in 0..4 {
+            lockout.record_failure("admin", "10.0.0.1");
+            assert!(!lockout.is_locked("admin", "10.0.0.1"));
+        }
+        // 第 5 次触发 15 分钟双维度锁定
+        lockout.record_failure("admin", "10.0.0.1");
+        assert!(lockout.is_locked("admin", "10.0.0.1"));
+        // 仅换 IP 仍被用户名锁定；仅换用户名仍被 IP 锁定
+        assert!(lockout.is_locked("admin", "10.0.0.2"));
+        assert!(lockout.is_locked("other", "10.0.0.1"));
+        assert!(!lockout.is_locked("other", "10.0.0.2"));
+
+        // 成功登录后清除对应维度锁定
+        lockout.reset("admin", "10.0.0.1");
+        assert!(!lockout.is_locked("admin", "10.0.0.1"));
+        assert!(!lockout.is_locked("admin", "10.0.0.2"));
+        assert!(!lockout.is_locked("other", "10.0.0.1"));
+    }
+}

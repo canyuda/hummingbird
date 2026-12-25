@@ -56,7 +56,7 @@ INIT_PW=$(grep -o 'password: [A-Za-z0-9]*' "$TMP/server.log" | awk '{print $2}')
 [ -n "$INIT_PW" ] && ok "首次启动生成初始密码" || bad "初始密码缺失"
 
 CK=$TMP/cookies
-J() { curl -s -b "$CK" -c "$CK" "$@"; }
+J() { curl -s -b "$CK" -c "$CK" -H "X-Requested-With: 1" "$@"; }
 
 say "认证流"
 R=$(curl -s -c "$CK" -X POST $BASE/api/auth/login -d "{\"username\":\"admin\",\"password\":\"$INIT_PW\"}")

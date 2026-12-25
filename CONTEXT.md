@@ -31,3 +31,15 @@ _Avoid_: BackoffConfig, RetrySetting
 **PushLog（推送日志）**:
 每条消息在单个渠道进入终态后落盘的一条结果记录，归属于某一次推送批次并记录实际重试次数与耗时。
 _Avoid_: AuditLog, History, Record
+
+**Heartbeat（失联告警）**:
+针对外部周期性作业设立的存活监测对象：在预期周期与宽限期内未收到心跳信号时视为失联并触发一次告警，再次收到信号后触发恢复通知。
+_Avoid_: Cron, HealthCheck, PingJob
+
+**QuietHours（静默时段）**:
+任务级的免打扰时间窗口，定义起止时刻、时区偏移与窗口内消息处置方式（直接丢弃或延后投递）。
+_Avoid_: MuteWindow, DndSchedule, SleepTime
+
+**DedupPolicy（去重冷却）**:
+任务级的短时抑制规则，在冷却窗口内对重复标识或相同内容的消息仅放行首次、跳过后续重复推送。
+_Avoid_: Throttle, RateLimit, AntiSpam

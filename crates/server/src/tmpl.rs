@@ -1,52 +1,63 @@
-// 模板引擎：自实现 {{var}} 占位符替换（设计 §2 —— 不引 tera/handlebars 的极致路线）。
-// 深化后统一承载默认值提取、变量合并（defaults < caller vars）、OutMessage 组装与 64KB 上限校验（#c6）。
-//
-// 语法：
-//   {{host}}            —— 用 variables["host"] 替换；未提供或非字符串值时替换为空串
-//   文本中的 {{ 与 }} 之外的字符原样保留
+// 模板引擎：纯同步 minijinja（禁用文件系统加载器，openspec expand-gateway-capabilities）。
+// 支持完整 JSON 类型变量（字符串、数字、布尔、数组、嵌套对象）、if/for 与点路径取值；
+// 缺失键仍静默渲染为空串（UndefinedBehavior::Chainable），兼容既有 {{host}} 写法。
 
-use crate::channels::OutMessage;
+use crate::channels::{MessageFormat, OutMessage};
+use minijinja::{Environment, UndefinedBehavior};
 use serde_json::{json, Map, Value};
 
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
-/// 把模板文本中的 {{key}} 替换为 vars 里对应的值（缺失或非字符串则替换为空串）
-pub fn render(template: &str, vars: &Value) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        match after.find("}}") {
-            Some(end) => {
-                let key = after[..end].trim();
-                out.push_str(vars[key].as_str().unwrap_or(""));
-                rest = &after[end + 2..];
-            }
-            // 没有闭合 }}：剩下的内容原样输出
-            None => {
-                out.push_str(&rest[start..]);
-                return out;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+fn build_env() -> Environment<'static> {
+    let mut env = Environment::new();
+    // 禁用加载器并允许链式未定义值静默转为空串，保持与既有 {{missing}} 行为兼容
+    env.set_undefined_behavior(UndefinedBehavior::Chainable);
+    env
 }
 
-/// 从模板 variables_json（[{key,desc,default}]）提取字符串默认值映射表
+/// 校验标题与正文模板语法；非法语法返回明确错误文案供 400 响应。
+pub fn validate_syntax(title_tpl: &str, body_tpl: &str) -> Result<(), String> {
+    let mut env = build_env();
+    env.add_template("title", title_tpl)
+        .map_err(|e| format!("invalid title template syntax: {e}"))?;
+    env.add_template("body", body_tpl)
+        .map_err(|e| format!("invalid body template syntax: {e}"))?;
+    Ok(())
+}
+
+/// 渲染单个模板字符串；非法语法返回明确错误。
+pub fn render_checked(template: &str, vars: &Value) -> Result<String, String> {
+    let env = build_env();
+    env.render_str(template, vars)
+        .map_err(|e| format!("template render error: {e}"))
+}
+
+/// 宽松渲染入口（用于已入库模板快速渲染；语法异常返回空串并打日志）。
+pub fn render(template: &str, vars: &Value) -> String {
+    match render_checked(template, vars) {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!("{e}");
+            String::new()
+        }
+    }
+}
+
+/// 从模板 variables_json（[{key,desc,default}]）提取默认值映射表（保留非 null JSON 值）
 pub fn extract_defaults(vars_json: &str) -> Map<String, Value> {
     let arr: Vec<Value> = serde_json::from_str(vars_json).unwrap_or_default();
     let mut out = Map::new();
     for v in arr {
-        if let (Some(key), Some(default)) = (v["key"].as_str(), v["default"].as_str()) {
-            out.insert(key.to_string(), json!(default));
+        if let Some(key) = v["key"].as_str() {
+            if let Some(default) = v.get("default").filter(|d| !d.is_null()) {
+                out.insert(key.to_string(), default.clone());
+            }
         }
     }
     out
 }
 
-/// 变量合并：模板默认值 < 调用方变量
+/// 变量合并：模板默认值 < 调用方变量（完整保留 JSON 类型）
 pub fn merge_vars(vars_json: &str, caller_vars: &Value) -> Value {
     let mut out = extract_defaults(vars_json);
     if let Some(extra) = caller_vars.as_object() {
@@ -57,7 +68,21 @@ pub fn merge_vars(vars_json: &str, caller_vars: &Value) -> Value {
     Value::Object(out)
 }
 
-/// 合并变量并渲染标题与正文为 OutMessage
+/// 合并变量并渲染为指定格式的 OutMessage
+pub fn render_message_with_format(
+    title_tpl: &str,
+    body_tpl: &str,
+    vars_json: &str,
+    caller_vars: &Value,
+    format: MessageFormat,
+) -> Result<OutMessage, String> {
+    let vars = merge_vars(vars_json, caller_vars);
+    let title = render_checked(title_tpl, &vars)?;
+    let body = render_checked(body_tpl, &vars)?;
+    Ok(OutMessage { title, body, format })
+}
+
+/// 便捷渲染（默认 Text 格式）
 pub fn render_message(
     title_tpl: &str,
     body_tpl: &str,
@@ -68,6 +93,7 @@ pub fn render_message(
     OutMessage {
         title: render(title_tpl, &vars),
         body: render(body_tpl, &vars),
+        format: MessageFormat::Text,
     }
 }
 
@@ -80,76 +106,75 @@ pub fn validate_size(msg: &OutMessage) -> Result<(), &'static str> {
     }
 }
 
+/// 便于构造空变量对象（无测试依赖）
+#[allow(dead_code)]
+pub fn empty_vars() -> Value {
+    json!({})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
-    fn replaces_known_vars() {
+    fn replaces_known_vars_and_missing_is_empty() {
         let vars = json!({"host": "pi", "status": "ok"});
         assert_eq!(render("{{host}} is {{status}}", &vars), "pi is ok");
-    }
-
-    #[test]
-    fn missing_var_becomes_empty() {
-        assert_eq!(render("[{{missing}}]", &json!({})), "[]");
-    }
-
-    #[test]
-    fn no_vars_keeps_text() {
+        assert_eq!(render("{{host}}-{{missing}}", &json!({"host": "pi"})), "pi-");
+        assert_eq!(render("{{a.b.c}}", &json!({})), "");
         assert_eq!(render("plain text", &json!({})), "plain text");
-    }
-
-    #[test]
-    fn multiple_occurrences() {
         assert_eq!(render("{{a}}+{{a}}", &json!({"a": "1"})), "1+1");
-    }
-
-    #[test]
-    fn unclosed_brace_left_as_is() {
-        assert_eq!(render("{{a} text", &json!({})), "{{a} text");
-    }
-
-    #[test]
-    fn trims_key_whitespace() {
         assert_eq!(render("{{  a  }}", &json!({"a": "x"})), "x");
-    }
-
-    #[test]
-    fn non_string_values_ignored() {
-        // 数字等非字符串变量按空串处理（调用方应传字符串）
-        assert_eq!(render("{{n}}", &json!({"n": 42})), "");
-        assert_eq!(render("{{n}}-{{flag}}", &json!({"n": 42, "flag": true})), "-");
-    }
-
-    #[test]
-    fn adjacent_placeholders() {
         assert_eq!(render("{{a}}{{b}}", &json!({"a": "x", "b": "y"})), "xy");
     }
 
     #[test]
-    fn extract_defaults_handles_normal_empty_bad_and_non_string() {
-        assert!(extract_defaults("not json").is_empty());
-        assert!(extract_defaults("[]").is_empty());
-        let vars = r#"[{"key":"host","default":"pi"},{"key":"n","default":5},{"key":"status","default":"ok"}]"#;
-        let map = extract_defaults(vars);
-        assert_eq!(map.get("host"), Some(&json!("pi")));
-        assert_eq!(map.get("status"), Some(&json!("ok")));
-        assert!(!map.contains_key("n"));
+    fn renders_full_json_types_and_alertmanager_loop() {
+        // minijinja 遵循 Jinja2 习惯输出布尔值为 True/False（数字直出）
+        assert_eq!(render("{{n}}-{{flag}}", &json!({"n": 42, "flag": true})), "42-True");
+        let tpl = "{% for a in alerts %}[{{ a.labels.severity }}] {{ a.labels.alertname }}{% endfor %} 共{{ count }}条";
+        let payload = json!({
+            "alerts": [{"labels": {"severity": "critical", "alertname": "DiskFull"}}],
+            "count": 1
+        });
+        assert_eq!(render(tpl, &payload), "[critical] DiskFull 共1条");
+        let cond = "{% if status == 'firing' %}告警{% else %}恢复{% endif %}";
+        assert_eq!(render(cond, &json!({"status": "firing"})), "告警");
+        assert_eq!(render(cond, &json!({"status": "resolved"})), "恢复");
     }
 
     #[test]
-    fn merge_and_render_message_prefers_caller_vars() {
+    fn invalid_syntax_is_rejected() {
+        assert!(validate_syntax("ok {{host}}", "{% if x %}").is_err());
+        assert!(validate_syntax("{{a} text", "body").is_err());
+        assert!(render_checked("{% for x in arr %}", &json!({})).is_err());
+    }
+
+    #[test]
+    fn extract_defaults_preserves_json_values() {
+        assert!(extract_defaults("not json").is_empty());
+        assert!(extract_defaults("[]").is_empty());
+        let vars = r#"[{"key":"host","default":"pi"},{"key":"n","default":5},{"key":"empty","default":null}]"#;
+        let map = extract_defaults(vars);
+        assert_eq!(map.get("host"), Some(&json!("pi")));
+        assert_eq!(map.get("n"), Some(&json!(5)));
+        assert!(!map.contains_key("empty"));
+    }
+
+    #[test]
+    fn merge_and_render_message_with_format() {
         let defs = r#"[{"key":"host","default":"pi"},{"key":"status","default":"ok"}]"#;
-        let msg = render_message(
+        let msg = render_message_with_format(
             "巡检:{{host}}",
-            "主机 {{host}} 状态 {{status}}",
+            "**主机** {{host}} 状态 {{status}}",
             defs,
             &json!({"host": "mac"}),
-        );
+            MessageFormat::Markdown,
+        )
+        .unwrap();
         assert_eq!(msg.title, "巡检:mac");
-        assert_eq!(msg.body, "主机 mac 状态 ok");
+        assert_eq!(msg.body, "**主机** mac 状态 ok");
+        assert_eq!(msg.format, MessageFormat::Markdown);
     }
 
     #[test]
@@ -157,12 +182,14 @@ mod tests {
         let ok_msg = OutMessage {
             title: "a".repeat(100),
             body: "b".repeat(MAX_MESSAGE_BYTES - 100),
+            format: MessageFormat::Text,
         };
         assert!(validate_size(&ok_msg).is_ok());
 
         let too_big = OutMessage {
             title: "a".repeat(100),
             body: "b".repeat(MAX_MESSAGE_BYTES - 99),
+            format: MessageFormat::Text,
         };
         assert_eq!(validate_size(&too_big), Err("message exceeds 64KB"));
     }

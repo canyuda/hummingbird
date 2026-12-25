@@ -8,7 +8,7 @@
 [![CI](https://github.com/canyuda/hummingbird/actions/workflows/build.yml/badge.svg)](https://github.com/canyuda/hummingbird/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Idle RSS](https://img.shields.io/badge/idle%20RSS-7.5_MB-2ea44f)
-![Single Binary](https://img.shields.io/badge/single%20binary-3_MB-blue)
+![Single Binary](https://img.shields.io/badge/single%20binary-4.1_MB-blue)
 
 **中文** · [English](README.en.md)
 
@@ -16,7 +16,7 @@
 
 ---
 
-蜂鸟是一个自托管的消息推送网关：一个 **3 MB** 的单文件二进制（Web 管理台已内嵌），常驻内存仅 **7.5 MB**，在树莓派 3B+（1 GB 内存）这样的小设备上稳跑。脚本、定时任务、监控系统只管调一个 HTTP 接口，剩下的事——模板渲染、多渠道分发、代理、日志——都交给它。
+蜂鸟是一个自托管的消息推送网关：一个 **4.1 MB**（Windows x64 实测；macOS arm64 基线 3.0 MB）的单文件二进制（Web 管理台已内嵌），常驻内存基线约 **7.5 MB**（目标 `< 16 MB`），在树莓派 3B+（1 GB 内存）这样的小设备上稳跑。脚本、定时任务、监控系统只管调一个 HTTP 接口，模板渲染（`minijinja`）、告警降噪、失联告警（Heartbeat）、13 渠道分发（含 Markdown / SMTP / 限频 / 主备降级）、代理、队列与日志都交给它。
 
 ## 📸 界面预览
 
@@ -38,22 +38,24 @@
 
 ## ✨ 为什么是蜂鸟
 
-- 🧠 **7.5 MB 常驻内存** —— 同步 Rust 栈（tiny_http + ureq + rusqlite），无常驻后台线程
-- 📦 **3 MB 单二进制** —— 前端构建产物直接内嵌，`scp` 一个文件即完成部署
-- 🍓 **为小设备而生** —— 树莓派 3B+（1 GB）实测可跑，SQLite 单文件存储，零外部依赖
+- 🧠 **超低常驻内存** —— 纯同步 Rust 栈（`tiny_http` + `ureq` + `rusqlite` + `minijinja` + 同步 `lettre`），仅维护 **1 条** Condvar 单定时线程，零 `tokio`/async 运行时
+- 📦 **4.1 MB 单二进制** —— 前端构建产物直接内嵌，`scp` 一个文件即完成部署
+- 🍓 **为小设备而生** —— 树莓派 3B+（1 GB）实测可跑，SQLite 单文件存储，支持 `VACUUM INTO` 在线热备份
 
-| 指标 | 目标 | 实测（macOS arm64） |
+| 指标 | 目标 | 实测 |
 |---|---|---|
-| 常态空闲 RSS | < 16 MB | **7.5 MB** |
-| 二进制体积（含内嵌前端） | < 20 MB | **3.0 MB** |
-| 单元测试 | — | 46/46 通过 |
-| 端到端自动化测试 | — | 65/65 通过 |
+| 常态空闲 RSS | < 16 MB | **7.5 MB**（macOS arm64 基线） |
+| 二进制体积（含内嵌前端） | < 20 MB（实务目标 ~7 MB） | **4.14 MB**（Windows x64 release） |
+| 单元测试 | — | **62/62** 通过（0 警告） |
+| 跨平台 HTTP 集成测试 | — | `tests/http_e2e.rs` 全链路通过 |
 
-## 📮 支持的渠道
+## 📮 支持的渠道（13 种）
 
-钉钉机器人 · 企微机器人 · 企微应用（直达微信）· 飞书机器人 · Telegram · Bark · ntfy · 通用 webhook
+钉钉机器人 · 企微机器人 · 企微应用（直达微信）· 飞书机器人 · Telegram · Bark · ntfy · 通用 webhook · Discord · Slack · PushPlus · ServerChan · SMTP 邮件（纯同步 `lettre` + `rustls`）
 
-每个渠道可单独配置 HTTP 代理（例如 Telegram 走本机 [mihomo](https://github.com/MetaCubeX/mihomo)）。
+- 支持模板 `format`（`text` | `markdown`），原生支持渠道走富文本协议，不支持的渠道自动优雅降级为纯文本。
+- 每个渠道支持独立 HTTP/SOCKS 代理（如 Telegram 走本机 [mihomo](https://github.com/MetaCubeX/mihomo)）与可选 `rate_limit_per_min` 令牌桶限频（超额自动入队延迟投递）。
+- 支持绑定级 `fallback_channel_ids` 主备降级：仅当全部主渠道均终态失败时才依次触发备用渠道。
 
 ## 🚀 快速开始
 
@@ -66,7 +68,7 @@ cargo build --release
 
 首次启动会在 stdout 打印 admin 初始密码（仅一次），浏览器打开 `http://<host>:8080` 登录后强制改密。
 
-**2. 在 Web 管理台完成配置**：添加渠道 → 编写模板（`{{var}}` 变量 + 默认值）→ 创建任务并绑定"模板 → 渠道组"，拿到任务 token。
+**2. 在 Web 管理台完成配置**：添加渠道 → 编写模板（纯同步 `minijinja` Jinja2 语法 + `text`/`markdown`）→ 创建任务并绑定"模板 → 主/备渠道组"（可配去重冷却、静默时段、重试策略），拿到任务 token。
 
 **3. 发起推送**——调用方只传模板和变量，发到哪些渠道由任务绑定决定：
 
@@ -90,14 +92,26 @@ curl -X POST http://<host>:8080/api/push \
 curl "http://<host>:8080/push/<任务token>?template=巡检&host=pi&status=ok"
 ```
 
-> **任务模型**：任务 = token（1:1）+ 若干"模板 → 渠道组"绑定。调用方无法指定渠道，token 泄露时爆炸半径最小。
+> **任务模型与降噪**：任务 = token（1:1）+ 若干"模板 → 主/备渠道组"绑定。调用方无法指定渠道，token 泄露时爆炸半径最小。v0.12 起单发省略 `variables` 时直接将原始 JSON body 作为模板变量上下文（兼容 Alertmanager/Grafana）；支持 `dedup_key` + `cooldown_secs` 去重冷却、跨午夜 `quiet_hours`（`drop`/`defer`；`drop` 不消耗去重冷却）。
+>
+> **v0.12 破坏性变更提示**：
+> 1. 模板引擎升级为 `minijinja`（禁用文件加载器），保留 `{{host}}` 与缺失键空串兼容，但不再将数字/布尔变量静默输出为空串（布尔按 Jinja2 输出 `True`/`False`）。
+> 2. 受会话守卫的非 GET/HEAD `/api/*` 管理接口强制要求非空 `X-Requested-With` 头（缺失返回 403）；外部 `/api/push`、`/push/*`、`/hb/*`、`/api/health`、`/metrics` 及登录/登出不受影响。
 
 ## 🔁 推送失败自动重试
 
 任务级配置（管理台任务表单，创建/编辑随时改）：**重试次数**（默认 3，不含首发，0-10）、**重试方式**（同步/异步）、**退避基数**（默认 1000ms，指数退避 1s/2s/4s…）。
 
 - **同步**（默认）：渠道线程内指数退避重试，HTTP 响应包含最终结果与 `retries` 次数。告警场景推荐——调用方拿到真实送达结果。注意最坏单渠道延迟 ≈ 4 × 渠道超时 + 7s 退避，调用方超时别设太短。
-- **异步**：首发失败立即入队（首响 `status: "retrying"`），由后续任意推送/日志/概览请求懒触发后台重试，终态才写日志（不重复计数）；队列滞留超 1 小时判过期不再发送。适合容忍分钟级延迟的高频调用。
+- **异步**：首发失败立即入队（首响 `status: "retrying"`），由**唯一单定时线程**按 `next_retry_at` 准时驱动（同时兼容推送收尾/日志/概览/手动 `POST /api/queue/drain` 触发），终态才写日志（不重复计数）；`retry` 条目滞留超 1 小时过期，静默/限频 `deferred` 条目滞留超 24 小时过期。管理台提供队列页支持查看、取消（`DELETE /api/queue/:id`）与手动触发。
+
+## 💓 失联告警、可观测与热备份
+
+- **失联告警（Heartbeat）**：独立 SHA-256 令牌上报端点 `GET/POST /hb/<token>`，绑定既有任务与模板；超时仅发送一次 `status="down"`，再次上报触发 `status="recovered"`。
+- **日志详情与一键重发**：`push_logs` 保存完整正文 `content_full`（旧记录回退 `content_brief`），支持 `GET /api/messages/:id` 与 `POST /api/messages/:id/replay`。
+- **Prometheus 指标**：`GET /metrics` 输出 OpenMetrics 文本（不含消息正文与密钥），默认公开只读，配置 `HB_METRICS_TOKEN` 后校验 `Authorization: Bearer`。
+- **在线热备份**：管理台设置页或 `GET /api/settings/backup` 通过 `VACUUM INTO` 不停机导出一致性 SQLite 快照并自动清理临时文件。
+- **优雅退出**：捕获 `SIGINT`/`SIGTERM` 后停止接收新连接、唤醒并 `join` 定时线程、等待在途投递收口。
 
 两点语义须知：
 
@@ -110,6 +124,7 @@ curl "http://<host>:8080/push/<任务token>?template=巡检&host=pi&status=ok"
 |---|---|---|
 | `HB_PORT` | `8080` | HTTP 监听端口（`0.0.0.0`） |
 | `HB_DB_PATH` | `./hummingbird.db` | SQLite 数据库文件路径 |
+| `HB_METRICS_TOKEN` | 空（公开只读） | 非空时 `GET /metrics` 校验 `Authorization: Bearer <token>` |
 
 ```bash
 HB_DB_PATH=/data/hb.db HB_PORT=9000 ./hummingbird   # 前台运行
@@ -170,8 +185,8 @@ cargo zigbuild --release --target armv7-unknown-linux-musleabihf  # 32 位系统
 ## 🧪 测试
 
 ```bash
-cargo test            # 单元测试（渲染器 / 渠道校验 / HMAC / URL 编码）
-bash tests/e2e.sh     # 端到端自动化：起服务 + 本地 webhook 接收器，44 项断言（含内存指标）
+cargo test            # 单元测试 + 跨平台 HTTP 集成测试（tests/http_e2e.rs，Windows/macOS/Linux 通用）
+bash tests/e2e.sh     # macOS/Linux Shell 端到端测试（含 release 空闲 RSS 测量）
 ```
 
 ## 📁 目录结构
@@ -182,26 +197,37 @@ bash tests/e2e.sh     # 端到端自动化：起服务 + 本地 webhook 接收�
 ```
 hummingbird/
 ├── Cargo.toml               # workspace + 极致省内存 release profile
-├── crates/server/           # 后端（tiny_http + ureq + rusqlite，同步栈）
-│   ├── src/main.rs          # 入口 + 路由分发
-│   ├── src/db.rs            # SQLite 单连接 + DDL + 引导
+├── CONTEXT.md               # 纯领域词汇表
+├── crates/server/           # 后端（tiny_http + ureq + rusqlite + minijinja + lettre，同步栈）
+│   ├── src/lib.rs           # AppState / 路由 dispatch / 优雅退出
+│   ├── src/main.rs          # 薄二进制入口
+│   ├── src/scheduler.rs     # 唯一 Condvar 单定时线程
+│   ├── src/noise.rs         # 内存 DedupCache + 跨午夜 QuietHours
+│   ├── src/heartbeat.rs     # 失联告警 CRUD + /hb/<token> + 扫描
+│   ├── src/metrics.rs       # GET /metrics OpenMetrics 导出
+│   ├── src/db.rs            # SQLite 单连接 + 版本化迁移（v2）+ VACUUM INTO
 │   ├── src/auth.rs          # argon2 / token / 防爆破锁定
 │   ├── src/api_auth.rs      # 登录/登出/改密 API
-│   ├── src/api_admin.rs     # 渠道/模板/任务/设置/日志 API
-│   ├── src/channels.rs      # 8 渠道实现 + 代理 Agent 缓存
-│   ├── src/push.rs          # 推送管线（渲染→绑定→并行发送→日志）
-│   ├── src/tmpl.rs          # {{var}} 模板渲染器
-│   └── src/http.rs          # HTTP 基础设施
-├── web/                     # Vue3 管理台（构建产物内嵌进二进制）
+│   ├── src/api_admin.rs     # 管理 API（渠道/模板/任务/队列/日志重发/设置/热备份）
+│   ├── src/channels.rs      # 13 渠道实现 + Markdown 降级 + 脱敏还原
+│   ├── src/delivery.rs      # 锁外投递 + 内存令牌桶限频 + ChannelSender seam
+│   ├── src/push.rs          # 推送编排（降噪/主备降级/重试/队列 drain）
+│   ├── src/push_log.rs      # 推送日志（content_full + 详情/重发来源 + 清理）
+│   ├── src/retry.rs         # 重试策略状态机与过期规则
+│   ├── src/task.rs          # 任务聚合、绑定解析与 token 生命周期
+│   ├── src/tmpl.rs          # 纯同步 minijinja 渲染与语法校验
+│   ├── src/http.rs          # HTTP 基础设施（含 X-Requested-With 提取）
+│   └── tests/http_e2e.rs    # 跨平台 Rust HTTP 端到端集成测试
+├── web/                     # Vue3 管理台（App.vue + src/components/*.vue，产物内嵌 web/dist）
 ├── docs/                    # 设计文档 / 部署指南 / 截图
-└── tests/e2e.sh             # 端到端自动化测试
+└── tests/e2e.sh             # macOS/Linux Shell 端到端测试
 ```
 
 </details>
 
 ## 📚 更多文档
 
-- [设计文档](docs/自研消息网关设计文档.md)（v0.8）
+- [设计文档](docs/自研消息网关设计文档.md)（v0.12）
 - [部署指南](docs/自研消息网关部署指南.md)
 - [运行时默认与自启动](docs/自研消息网关运行时默认与自启动.md)
 

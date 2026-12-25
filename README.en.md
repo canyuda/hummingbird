@@ -8,7 +8,7 @@
 [![CI](https://github.com/canyuda/hummingbird/actions/workflows/build.yml/badge.svg)](https://github.com/canyuda/hummingbird/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Idle RSS](https://img.shields.io/badge/idle%20RSS-7.5_MB-2ea44f)
-![Single Binary](https://img.shields.io/badge/single%20binary-3_MB-blue)
+![Single Binary](https://img.shields.io/badge/single%20binary-4.1_MB-blue)
 
 [中文](README.md) · **English**
 
@@ -16,7 +16,7 @@
 
 ---
 
-Hummingbird is a self-hosted notification gateway: a **3 MB** single binary (Web console embedded) that idles at **7.5 MB** RSS and runs comfortably on tiny boxes like a Raspberry Pi 3B+ (1 GB). Your scripts, cron jobs and monitors call one HTTP endpoint — templating, multi-channel fan-out, proxying and logging are all handled for you.
+Hummingbird is a self-hosted notification gateway: a **4.1 MB** (Windows x64 measured; macOS arm64 baseline 3.0 MB) single binary (Web console embedded) that idles around **7.5 MB** RSS (budget `< 16 MB`) and runs comfortably on tiny boxes like a Raspberry Pi 3B+ (1 GB). Your scripts, cron jobs and monitors call one HTTP endpoint — `minijinja` templating, alert noise control, dead-man's-switch Heartbeats, 13-channel fan-out (with Markdown / SMTP / rate limiting / fallback), proxying, queue management and logging are all handled for you.
 
 ## 📸 Screenshots
 
@@ -38,22 +38,24 @@ Hummingbird is a self-hosted notification gateway: a **3 MB** single binary (Web
 
 ## ✨ Why Hummingbird
 
-- 🧠 **7.5 MB idle RSS** — synchronous Rust stack (tiny_http + ureq + rusqlite), no resident background threads
-- 📦 **3 MB single binary** — the frontend build is embedded; deploy by copying one file
-- 🍓 **Built for small devices** — verified on a Raspberry Pi 3B+ (1 GB), single-file SQLite storage, zero external dependencies
+- 🧠 **Tiny memory footprint** — pure synchronous Rust stack (`tiny_http` + `ureq` + `rusqlite` + `minijinja` + sync `lettre`), at most **1** Condvar timer thread, zero `tokio`/async runtime
+- 📦 **4.1 MB single binary** — the frontend build is embedded; deploy by copying one file
+- 🍓 **Built for small devices** — verified on a Raspberry Pi 3B+ (1 GB), single-file SQLite storage with online `VACUUM INTO` hot backup
 
-| Metric | Target | Measured (macOS arm64) |
+| Metric | Target | Measured |
 |---|---|---|
-| Idle RSS | < 16 MB | **7.5 MB** |
-| Binary size (frontend embedded) | < 20 MB | **3.0 MB** |
-| Unit tests | — | 46/46 passed |
-| End-to-end tests | — | 65/65 passed |
+| Idle RSS | < 16 MB | **7.5 MB** (macOS arm64 baseline) |
+| Binary size (frontend embedded) | < 20 MB (~7 MB practical target) | **4.14 MB** (Windows x64 release) |
+| Unit tests | — | **62/62** passed (0 warnings) |
+| Cross-platform HTTP E2E | — | `tests/http_e2e.rs` passed |
 
-## 📮 Supported Channels
+## 📮 Supported Channels (13)
 
-DingTalk Bot · WeCom Bot · WeCom App (delivers straight into WeChat) · Feishu (Lark) Bot · Telegram · Bark · ntfy · generic webhook
+DingTalk Bot · WeCom Bot · WeCom App (delivers straight into WeChat) · Feishu (Lark) Bot · Telegram · Bark · ntfy · generic webhook · Discord · Slack · PushPlus · ServerChan · SMTP Email (sync `lettre` + `rustls`)
 
-Each channel can use its own HTTP proxy (e.g. Telegram via a local [mihomo](https://github.com/MetaCubeX/mihomo) instance).
+- Supports template `format` (`text` | `markdown`): Markdown-capable channels send native rich text; text-only channels gracefully degrade to readable plain text.
+- Each channel supports an optional HTTP/SOCKS proxy (e.g. Telegram via local [mihomo](https://github.com/MetaCubeX/mihomo)) and optional `rate_limit_per_min` token-bucket throttling (excess deliveries defer to the queue).
+- Bindings support optional `fallback_channel_ids`: backup channels are tried sequentially only when **all** primary channels terminally fail.
 
 ## 🚀 Quick Start
 
@@ -66,7 +68,7 @@ cargo build --release
 
 On first start the initial admin password is printed to stdout (once). Open `http://<host>:8080`, sign in, and you'll be asked to change it.
 
-**2. Configure in the Web console**: add channels → write templates (`{{var}}` variables with defaults) → create a task binding "template → channel group" and get its token.
+**2. Configure in the Web console**: add channels → write templates (sync `minijinja` Jinja2 syntax + `text`/`markdown`) → create a task binding "template → primary/fallback channel groups" (with optional dedup cooldown, quiet hours and retry policy) and get its token.
 
 **3. Push** — callers only send a template and its variables; which channels deliver it is decided by the task binding:
 
@@ -90,14 +92,26 @@ curl -X POST http://<host>:8080/api/push \
 curl "http://<host>:8080/push/<task-token>?template=inspection&host=pi&status=ok"
 ```
 
-> **Task model**: a task = a token (1:1) plus "template → channel group" bindings. Callers cannot choose channels, so a leaked token has the smallest possible blast radius.
+> **Task model & noise control**: a task = a token (1:1) plus "template → primary/fallback channel group" bindings. Callers cannot choose channels, minimizing blast radius. When `variables` is omitted on single or batch items, the raw JSON object is passed as template variables (Alertmanager/Grafana friendly). Supports `dedup_key` + `cooldown_secs` deduplication and cross-midnight `quiet_hours` (`drop`/`defer`; `drop` does not consume cooldown).
+>
+> **v0.12 BREAKING changes**:
+> 1. Template rendering uses `minijinja` (no filesystem loader). `{{host}}` and missing-key-as-empty stay compatible, while numbers and booleans render with full JSON types (`True`/`False` per Jinja2).
+> 2. Session-guarded non-GET/HEAD `/api/*` admin endpoints require a non-empty `X-Requested-With` header (403 otherwise). External `/api/push`, `/push/*`, `/hb/*`, `/api/health`, `/metrics`, login and logout are unaffected.
 
 ## 🔁 Automatic Retry on Push Failure
 
 Configured per task in the web console (task form, editable any time): **retry count** (default 3, excluding the first attempt, 0-10), **mode** (sync/async), and **backoff base** (default 1000ms, exponential 1s/2s/4s…).
 
 - **Sync** (default): exponential-backoff retries inside the channel thread; the HTTP response carries the final outcome and the `retries` count. Recommended for alerts — the caller learns the real delivery result. Worst-case per-channel latency ≈ 4 × channel timeout + 7s backoff, so keep caller timeouts generous.
-- **Async**: a failed first attempt is queued immediately (response `status: "retrying"`); retries are drained lazily by any subsequent push/log/overview request, and only the final outcome is logged (no double counting). Queue entries older than 1 hour expire unsent. Suited for high-volume callers that tolerate minute-level delay.
+- **Async**: a failed first attempt is queued immediately (response `status: "retrying"`) and drained on time by the **single Condvar timer thread** (plus push tail / logs / overview / manual `POST /api/queue/drain` triggers), logging only at terminal state (no double counting). `retry` items expire after 1 hour; quiet-hours/rate-limit `deferred` items expire after 24 hours. Manage entries via the Queue page (`GET /api/queue`, `DELETE /api/queue/:id`, `POST /api/queue/drain`).
+
+## 💓 Heartbeats, Observability & Hot Backup
+
+- **Heartbeats (Dead Man's Switch)**: independent SHA-256 token endpoint `GET/POST /hb/<token>` bound to an existing task + template; sends `status="down"` once on timeout and `status="recovered"` on return ping.
+- **Full log details & replay**: `push_logs` stores `content_full` (legacy rows fall back to `content_brief`), exposed via `GET /api/messages/:id` and `POST /api/messages/:id/replay`.
+- **Prometheus metrics**: `GET /metrics` serves OpenMetrics text (never contains message bodies or secrets). Public read-only by default; set `HB_METRICS_TOKEN` to require `Authorization: Bearer`.
+- **Online hot backup**: download a consistent SQLite snapshot without stopping the server via Settings or `GET /api/settings/backup` (`VACUUM INTO`, temp file auto-cleaned).
+- **Graceful shutdown**: on `SIGINT`/`SIGTERM`, stops accepting new requests, wakes and joins the timer thread, and drains in-flight deliveries.
 
 Two semantics to know:
 
@@ -110,6 +124,7 @@ Two semantics to know:
 |---|---|---|
 | `HB_PORT` | `8080` | HTTP listen port (`0.0.0.0`) |
 | `HB_DB_PATH` | `./hummingbird.db` | SQLite database file path |
+| `HB_METRICS_TOKEN` | empty (public read-only) | When set, `GET /metrics` requires `Authorization: Bearer <token>` |
 
 ```bash
 HB_DB_PATH=/data/hb.db HB_PORT=9000 ./hummingbird   # run in foreground
@@ -170,8 +185,8 @@ cargo zigbuild --release --target armv7-unknown-linux-musleabihf  # 32-bit syste
 ## 🧪 Testing
 
 ```bash
-cargo test            # unit tests (renderer / channel validation / HMAC / URL encoding)
-bash tests/e2e.sh     # end-to-end: boots the server + a local webhook receiver, 44 assertions (incl. memory)
+cargo test            # unit tests + cross-platform HTTP E2E (tests/http_e2e.rs on Windows/macOS/Linux)
+bash tests/e2e.sh     # macOS/Linux shell E2E (includes release idle RSS check)
 ```
 
 ## 📁 Project Layout
@@ -182,26 +197,37 @@ bash tests/e2e.sh     # end-to-end: boots the server + a local webhook receiver,
 ```
 hummingbird/
 ├── Cargo.toml               # workspace + memory-frugal release profile
-├── crates/server/           # backend (tiny_http + ureq + rusqlite, synchronous stack)
-│   ├── src/main.rs          # entry point + routing
-│   ├── src/db.rs            # SQLite single connection + DDL + bootstrap
+├── CONTEXT.md               # pure domain glossary
+├── crates/server/           # backend (tiny_http + ureq + rusqlite + minijinja + lettre, sync stack)
+│   ├── src/lib.rs           # AppState / routing dispatch / graceful shutdown
+│   ├── src/main.rs          # thin binary entry point
+│   ├── src/scheduler.rs     # single Condvar timer thread
+│   ├── src/noise.rs         # in-memory DedupCache + cross-midnight QuietHours
+│   ├── src/heartbeat.rs     # heartbeat CRUD + /hb/<token> + overdue scanner
+│   ├── src/metrics.rs       # GET /metrics OpenMetrics exporter
+│   ├── src/db.rs            # SQLite single connection + v2 migrations + VACUUM INTO
 │   ├── src/auth.rs          # argon2 / tokens / brute-force lockout
 │   ├── src/api_auth.rs      # login/logout/password APIs
-│   ├── src/api_admin.rs     # channels/templates/tasks/settings/logs APIs
-│   ├── src/channels.rs      # 8 channel implementations + proxy agent cache
-│   ├── src/push.rs          # push pipeline (render → bind → fan-out → log)
-│   ├── src/tmpl.rs          # {{var}} template renderer
-│   └── src/http.rs          # HTTP infrastructure
-├── web/                     # Vue3 console (build output embedded into the binary)
+│   ├── src/api_admin.rs     # admin APIs (channels/templates/tasks/queue/replay/settings/backup)
+│   ├── src/channels.rs      # 13 channel implementations + Markdown degradation + masking
+│   ├── src/delivery.rs      # lock-free delivery + token-bucket limiter + ChannelSender seam
+│   ├── src/push.rs          # push pipeline (noise / fallback / retry / queue drain)
+│   ├── src/push_log.rs      # push logs (content_full + detail/replay + cleanup)
+│   ├── src/retry.rs         # retry policy state machine & expiry rules
+│   ├── src/task.rs          # task aggregate, binding resolution & token lifecycle
+│   ├── src/tmpl.rs          # sync minijinja renderer & syntax validation
+│   ├── src/http.rs          # HTTP helpers (incl. X-Requested-With check)
+│   └── tests/http_e2e.rs    # cross-platform Rust HTTP integration tests
+├── web/                     # Vue3 console (App.vue + src/components/*.vue, embedded web/dist)
 ├── docs/                    # design doc / deployment guide / screenshots (Chinese)
-└── tests/e2e.sh             # end-to-end tests
+└── tests/e2e.sh             # macOS/Linux shell end-to-end tests
 ```
 
 </details>
 
 ## 📚 Documentation (Chinese)
 
-- [Design document](docs/自研消息网关设计文档.md) (v0.8)
+- [Design document](docs/自研消息网关设计文档.md) (v0.12)
 - [Deployment guide](docs/自研消息网关部署指南.md)
 - [Runtime defaults & autostart](docs/自研消息网关运行时默认与自启动.md)
 

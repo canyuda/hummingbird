@@ -4,7 +4,9 @@
 
 use crate::api_auth::{err, Resp};
 use crate::auth;
+use crate::channels::MessageFormat;
 use crate::db::Db;
+use crate::noise::TaskPolicy;
 use crate::retry::RetryPolicy;
 use rusqlite::{params, Transaction};
 use serde_json::{json, Value};
@@ -14,12 +16,14 @@ pub struct Task {
     pub id: i64,
     pub enabled: bool,
     pub retry: RetryPolicy,
+    pub policy: TaskPolicy,
 }
 
 #[derive(Debug, Clone)]
 pub struct BindingInput {
     pub template_id: i64,
     pub channel_ids: Vec<i64>,
+    pub fallback_channel_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -29,13 +33,16 @@ pub struct ResolvedBinding {
     pub title_tpl: String,
     pub body_tpl: String,
     pub variables_json: String,
+    pub format: MessageFormat,
     pub channel_ids: Vec<i64>,
+    pub fallback_channel_ids: Vec<i64>,
 }
 
 pub struct TaskUpdate<'a> {
     pub name: Option<&'a str>,
     pub enabled: Option<bool>,
     pub retry: Option<&'a Value>,
+    pub policy: Option<&'a Value>,
     pub bindings: Option<Vec<BindingInput>>,
 }
 
@@ -63,6 +70,7 @@ pub fn parse_bindings_input(arr: &[Value]) -> Vec<BindingInput> {
         .map(|b| BindingInput {
             template_id: b["template_id"].as_i64().unwrap_or(0),
             channel_ids: parse_channel_ids_value(&b["channel_ids"]),
+            fallback_channel_ids: parse_channel_ids_value(&b["fallback_channel_ids"]),
         })
         .collect()
 }
@@ -108,7 +116,7 @@ fn validate_bindings(tx: &Transaction<'_>, bindings: &[BindingInput]) -> Result<
                 b.template_id
             )));
         }
-        for cid in &b.channel_ids {
+        for cid in b.channel_ids.iter().chain(b.fallback_channel_ids.iter()) {
             let ch_exists: i64 = tx
                 .query_row(
                     "SELECT COUNT(*) FROM channels WHERE id = ?1",
@@ -127,9 +135,11 @@ fn validate_bindings(tx: &Transaction<'_>, bindings: &[BindingInput]) -> Result<
 fn insert_bindings(tx: &Transaction<'_>, task_id: i64, bindings: &[BindingInput]) -> Result<(), TaskError> {
     for b in bindings {
         let cids_json = serde_json::to_string(&b.channel_ids).unwrap_or_else(|_| "[]".into());
+        let fb_json = serde_json::to_string(&b.fallback_channel_ids).unwrap_or_else(|_| "[]".into());
         tx.execute(
-            "INSERT INTO task_bindings (task_id, template_id, channel_ids_json) VALUES (?1, ?2, ?3)",
-            params![task_id, b.template_id, cids_json],
+            "INSERT INTO task_bindings (task_id, template_id, channel_ids_json, fallback_channel_ids_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![task_id, b.template_id, cids_json, fb_json],
         )
         .map_err(|e| {
             if is_constraint_err(&e) {
@@ -155,13 +165,14 @@ pub fn list(db: &Db) -> Vec<Value> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, enabled, token_prefix, token_last_used_at,
-                        created_at, updated_at, retry_json
+                        created_at, updated_at, retry_json, policy_json
                  FROM tasks ORDER BY id",
             )
             .unwrap();
         let mut tasks: Vec<Value> = stmt
             .query_map([], |r| {
                 let retry_raw: String = r.get(7)?;
+                let policy_raw: String = r.get(8)?;
                 Ok(json!({
                     "id": r.get::<_, i64>(0)?,
                     "name": r.get::<_, String>(1)?,
@@ -171,6 +182,7 @@ pub fn list(db: &Db) -> Vec<Value> {
                     "created_at": r.get::<_, String>(5)?,
                     "updated_at": r.get::<_, String>(6)?,
                     "retry": RetryPolicy::from_stored(&retry_raw).to_json_value(),
+                    "policy": TaskPolicy::from_stored(&policy_raw).to_json_value(),
                 }))
             })
             .unwrap()
@@ -181,7 +193,7 @@ pub fn list(db: &Db) -> Vec<Value> {
             let task_id = task["id"].as_i64().unwrap();
             let mut b = conn
                 .prepare(
-                    "SELECT b.template_id, t.name, b.channel_ids_json
+                    "SELECT b.template_id, t.name, b.channel_ids_json, b.fallback_channel_ids_json
                      FROM task_bindings b JOIN templates t ON t.id = b.template_id
                      WHERE b.task_id = ?1",
                 )
@@ -189,10 +201,12 @@ pub fn list(db: &Db) -> Vec<Value> {
             let bindings: Vec<Value> = b
                 .query_map(params![task_id], |r| {
                     let cids_str: String = r.get(2)?;
+                    let fb_str: String = r.get(3)?;
                     Ok(json!({
                         "template_id": r.get::<_, i64>(0)?,
                         "template_name": r.get::<_, String>(1)?,
                         "channel_ids": parse_channel_ids_json(&cids_str),
+                        "fallback_channel_ids": parse_channel_ids_json(&fb_str),
                     }))
                 })
                 .unwrap()
@@ -210,6 +224,7 @@ pub fn create(
     name: &str,
     bindings: &[BindingInput],
     retry_opt: Option<&Value>,
+    policy_opt: Option<&Value>,
 ) -> Result<String, TaskError> {
     if name.is_empty() {
         return Err(TaskError::BadRequest("name required".into()));
@@ -218,15 +233,20 @@ pub fn create(
         Some(v) => RetryPolicy::from_input(v).map_err(TaskError::BadRequest)?,
         None => RetryPolicy::default(),
     };
+    let task_policy = match policy_opt {
+        Some(v) => TaskPolicy::from_input(v).map_err(TaskError::BadRequest)?,
+        None => TaskPolicy::default(),
+    };
     let retry_json = retry_policy.to_json_string();
+    let policy_json = task_policy.to_json_string();
     let (token, token_hash, token_prefix) = issue_token();
 
     db.with_tx(|tx| {
         validate_bindings(tx, bindings)?;
         match tx.execute(
-            "INSERT INTO tasks (user_id, name, token_hash, token_prefix, retry_json)
-             VALUES (1, ?1, ?2, ?3, ?4)",
-            params![name, token_hash, token_prefix, retry_json],
+            "INSERT INTO tasks (user_id, name, token_hash, token_prefix, retry_json, policy_json)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+            params![name, token_hash, token_prefix, retry_json, policy_json],
         ) {
             Ok(_) => {}
             Err(e) if is_constraint_err(&e) => {
@@ -240,10 +260,14 @@ pub fn create(
     })
 }
 
-/// 单事务更新任务（先校验 retry 与全部 bindings 引用，避免部分写入或 FK/UNIQUE panic）
+/// 单事务更新任务（先校验 retry、policy 与全部 bindings 引用，避免部分写入或 FK/UNIQUE panic）
 pub fn update(db: &Db, id: i64, patch: TaskUpdate<'_>) -> Result<(), TaskError> {
     let retry_json = match patch.retry {
         Some(v) => Some(RetryPolicy::from_input(v).map_err(TaskError::BadRequest)?.to_json_string()),
+        None => None,
+    };
+    let policy_json = match patch.policy {
+        Some(v) => Some(TaskPolicy::from_input(v).map_err(TaskError::BadRequest)?.to_json_string()),
         None => None,
     };
 
@@ -285,6 +309,13 @@ pub fn update(db: &Db, id: i64, patch: TaskUpdate<'_>) -> Result<(), TaskError> 
                 params![rj, id],
             )
             .expect("update task retry");
+        }
+        if let Some(ref pj) = policy_json {
+            tx.execute(
+                "UPDATE tasks SET policy_json = ?1, updated_at = datetime('now') WHERE id = ?2",
+                params![pj, id],
+            )
+            .expect("update task policy");
         }
         if let Some(bindings) = patch.bindings.as_deref() {
             tx.execute("DELETE FROM task_bindings WHERE task_id = ?1", params![id])
@@ -331,14 +362,16 @@ pub fn auth_token(db: &Db, raw_token: &str) -> Option<Task> {
     db.with_conn(|conn| {
         let task = conn
             .query_row(
-                "SELECT id, enabled, retry_json FROM tasks WHERE token_hash = ?1",
+                "SELECT id, enabled, retry_json, policy_json FROM tasks WHERE token_hash = ?1",
                 params![hash],
                 |r| {
                     let retry_raw: String = r.get(2)?;
+                    let policy_raw: String = r.get(3)?;
                     Ok(Task {
                         id: r.get(0)?,
                         enabled: r.get::<_, i64>(1)? != 0,
                         retry: RetryPolicy::from_stored(&retry_raw),
+                        policy: TaskPolicy::from_stored(&policy_raw),
                     })
                 },
             )
@@ -351,15 +384,40 @@ pub fn auth_token(db: &Db, raw_token: &str) -> Option<Task> {
     })
 }
 
+/// 按 task_id 加载任务配置（供心跳告警等内部触发路径复用）
+pub fn load_by_id(db: &Db, task_id: i64) -> Option<Task> {
+    db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT id, enabled, retry_json, policy_json FROM tasks WHERE id = ?1",
+            params![task_id],
+            |r| {
+                let retry_raw: String = r.get(2)?;
+                let policy_raw: String = r.get(3)?;
+                Ok(Task {
+                    id: r.get(0)?,
+                    enabled: r.get::<_, i64>(1)? != 0,
+                    retry: RetryPolicy::from_stored(&retry_raw),
+                    policy: TaskPolicy::from_stored(&policy_raw),
+                })
+            },
+        )
+        .ok()
+    })
+}
+
 fn row_to_resolved_binding(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResolvedBinding> {
     let cids_str: String = r.get(5)?;
+    let fmt_str: String = r.get(6)?;
+    let fb_str: String = r.get(7)?;
     Ok(ResolvedBinding {
         template_id: r.get(0)?,
         template_name: r.get(1)?,
         title_tpl: r.get(2)?,
         body_tpl: r.get(3)?,
         variables_json: r.get(4)?,
+        format: MessageFormat::from_stored(&fmt_str),
         channel_ids: parse_channel_ids_json(&cids_str),
+        fallback_channel_ids: parse_channel_ids_json(&fb_str),
     })
 }
 
@@ -389,7 +447,8 @@ pub fn resolve_binding(
             if count == 1 {
                 return conn
                     .query_row(
-                        "SELECT t.id, t.name, t.title_tpl, t.body_tpl, t.variables_json, b.channel_ids_json
+                        "SELECT t.id, t.name, t.title_tpl, t.body_tpl, t.variables_json,
+                                b.channel_ids_json, t.format, b.fallback_channel_ids_json
                          FROM task_bindings b JOIN templates t ON t.id = b.template_id
                          WHERE b.task_id = ?1 LIMIT 1",
                         params![task_id],
@@ -408,7 +467,8 @@ pub fn resolve_binding(
         };
         conn.query_row(
             &format!(
-                "SELECT t.id, t.name, t.title_tpl, t.body_tpl, t.variables_json, b.channel_ids_json
+                "SELECT t.id, t.name, t.title_tpl, t.body_tpl, t.variables_json,
+                        b.channel_ids_json, t.format, b.fallback_channel_ids_json
                  FROM task_bindings b JOIN templates t ON t.id = b.template_id
                  WHERE b.task_id = ?1 AND {cond}"
             ),
@@ -430,7 +490,8 @@ pub fn load_test_bindings(
     let rows = db.with_conn(|conn| {
         let mut stmt = conn
             .prepare(
-                "SELECT t.id, t.name, t.title_tpl, t.body_tpl, t.variables_json, b.channel_ids_json
+                "SELECT t.id, t.name, t.title_tpl, t.body_tpl, t.variables_json,
+                        b.channel_ids_json, t.format, b.fallback_channel_ids_json
                  FROM task_bindings b JOIN templates t ON t.id = b.template_id
                  WHERE b.task_id = ?1 AND (?2 IS NULL OR b.template_id = ?2)",
             )
@@ -489,19 +550,22 @@ mod tests {
         let tok = create(
             &tmp.db,
             "ops",
-            &[BindingInput { template_id: t1, channel_ids: vec![c1] }],
+            &[BindingInput { template_id: t1, channel_ids: vec![c1], fallback_channel_ids: vec![] }],
+            None,
             None,
         )
         .unwrap();
         assert!(tok.starts_with("hb"));
 
-        // 模拟库中存在损坏 retry_json → list 仍回传完整规范化默认对象
+        // 模拟库中存在损坏 retry_json 与 policy_json → list 仍回传完整规范化默认对象
         tmp.db.with_conn(|conn| {
-            conn.execute("UPDATE tasks SET retry_json = 'broken'", []).unwrap();
+            conn.execute("UPDATE tasks SET retry_json = 'broken', policy_json = 'bad'", [])
+                .unwrap();
         });
         let items = list(&tmp.db);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["retry"], RetryPolicy::default().to_json_value());
+        assert_eq!(items[0]["policy"], TaskPolicy::default().to_json_value());
     }
 
     #[test]
@@ -511,14 +575,16 @@ mod tests {
         create(
             &tmp.db,
             "alpha",
-            &[BindingInput { template_id: t1, channel_ids: vec![c1] }],
+            &[BindingInput { template_id: t1, channel_ids: vec![c1], fallback_channel_ids: vec![] }],
+            None,
             None,
         )
         .unwrap();
         create(
             &tmp.db,
             "beta",
-            &[BindingInput { template_id: t2, channel_ids: vec![c1] }],
+            &[BindingInput { template_id: t2, channel_ids: vec![c1], fallback_channel_ids: vec![] }],
+            None,
             None,
         )
         .unwrap();
@@ -531,7 +597,12 @@ mod tests {
                 name: Some("renamed"),
                 enabled: None,
                 retry: None,
-                bindings: Some(vec![BindingInput { template_id: 999, channel_ids: vec![c1] }]),
+                policy: None,
+                bindings: Some(vec![BindingInput {
+                    template_id: 999,
+                    channel_ids: vec![c1],
+                    fallback_channel_ids: vec![],
+                }]),
             },
         )
         .unwrap_err();
@@ -540,7 +611,7 @@ mod tests {
         assert_eq!(items[0]["name"], "alpha");
         assert_eq!(items[0]["bindings"][0]["template_id"], t1);
 
-        // 坏 channel_id → 400 且回滚
+        // 坏 channel_id / fallback_channel_id → 400 且回滚
         let err = update(
             &tmp.db,
             1,
@@ -548,13 +619,35 @@ mod tests {
                 name: None,
                 enabled: None,
                 retry: None,
-                bindings: Some(vec![BindingInput { template_id: t1, channel_ids: vec![888] }]),
+                policy: None,
+                bindings: Some(vec![BindingInput {
+                    template_id: t1,
+                    channel_ids: vec![888],
+                    fallback_channel_ids: vec![],
+                }]),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, TaskError::BadRequest(_)));
+        let err = update(
+            &tmp.db,
+            1,
+            TaskUpdate {
+                name: None,
+                enabled: None,
+                retry: None,
+                policy: None,
+                bindings: Some(vec![BindingInput {
+                    template_id: t1,
+                    channel_ids: vec![c1],
+                    fallback_channel_ids: vec![777],
+                }]),
             },
         )
         .unwrap_err();
         assert!(matches!(err, TaskError::BadRequest(_)));
 
-        // 越界 retry 同时传 name → 400 且不部分写入 name
+        // 越界 retry 或非法 policy 同时传 name → 400 且不部分写入 name
         let bad_retry = json!({"max": 11});
         let err = update(
             &tmp.db,
@@ -563,6 +656,21 @@ mod tests {
                 name: Some("partial"),
                 enabled: None,
                 retry: Some(&bad_retry),
+                policy: None,
+                bindings: None,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, TaskError::BadRequest(_)));
+        let bad_policy = json!({"cooldown_secs": -5});
+        let err = update(
+            &tmp.db,
+            1,
+            TaskUpdate {
+                name: Some("partial"),
+                enabled: None,
+                retry: None,
+                policy: Some(&bad_policy),
                 bindings: None,
             },
         )
@@ -574,7 +682,13 @@ mod tests {
         let err = update(
             &tmp.db,
             1,
-            TaskUpdate { name: Some("beta"), enabled: None, retry: None, bindings: None },
+            TaskUpdate {
+                name: Some("beta"),
+                enabled: None,
+                retry: None,
+                policy: None,
+                bindings: None,
+            },
         )
         .unwrap_err();
         assert!(matches!(err, TaskError::Conflict(_)));
@@ -587,7 +701,8 @@ mod tests {
         let old = create(
             &tmp.db,
             "ops",
-            &[BindingInput { template_id: t1, channel_ids: vec![c1] }],
+            &[BindingInput { template_id: t1, channel_ids: vec![c1], fallback_channel_ids: vec![] }],
+            None,
             None,
         )
         .unwrap();
@@ -604,7 +719,8 @@ mod tests {
         create(
             &tmp.db,
             "single",
-            &[BindingInput { template_id: t1, channel_ids: vec![c1] }],
+            &[BindingInput { template_id: t1, channel_ids: vec![c1], fallback_channel_ids: vec![] }],
+            None,
             None,
         )
         .unwrap();
@@ -623,9 +739,10 @@ mod tests {
             &tmp.db,
             "multi",
             &[
-                BindingInput { template_id: t1, channel_ids: vec![c1] },
-                BindingInput { template_id: t2, channel_ids: vec![c1] },
+                BindingInput { template_id: t1, channel_ids: vec![c1], fallback_channel_ids: vec![] },
+                BindingInput { template_id: t2, channel_ids: vec![c1], fallback_channel_ids: vec![] },
             ],
+            None,
             None,
         )
         .unwrap();

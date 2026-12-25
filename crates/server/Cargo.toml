@@ -1,6 +1,6 @@
 [package]
 name = "hummingbird"
-version = "0.1.5"
+version = "0.2.0"
 edition = "2021"
 description = "Hummingbird - minimal multi-channel message push gateway"
 license = "MIT"
@@ -36,3 +36,9 @@ form_urlencoded = "1"
 # 轻量日志输出到 stdout/stderr
 log = "0.4"
 env_logger = "0.11"
+# 模板引擎：纯同步 Jinja2 子集，禁用文件系统加载器
+minijinja = { version = "2", default-features = false, features = ["builtins", "serde"] }
+# SMTP 邮件渠道：纯同步 rustls（复用现有 TLS 栈，零 tokio/async）
+lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "rustls-tls"] }
+# 跨平台 SIGINT/SIGTERM 优雅退出
+ctrlc = "3"

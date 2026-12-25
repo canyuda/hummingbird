@@ -1,18 +1,20 @@
-// 管理 API：渠道 / 模板 / 任务（含绑定与 token）/ 设置 / 推送日志（设计 §5）。
-// 全部走 session 认证，由 main.rs 的路由统一守卫后进入这里。
-// 领域逻辑下沉至 channels / tmpl / task / delivery / push_log，这里只做参数解析与响应装配。
+// 管理 API：渠道 / 模板 / 任务（含绑定与 token）/ 队列 / 设置 / 热备份 / 推送日志（设计 §5）。
+// 全部走 session + CSRF 头守卫，由 lib.rs::dispatch 统一路由后进入这里。
 
 use crate::api_auth::{err, Resp};
-use crate::channels::{self, OutMessage};
+use crate::channels::{self, MessageFormat, OutMessage};
 use crate::delivery;
-use crate::http::ReqCtx;
-use crate::push_log;
+use crate::http::{ctype, ReqCtx};
+use crate::push_log::{self, LogEntry};
 use crate::task::{self, TaskUpdate};
 use crate::tmpl;
 use crate::AppState;
 use rusqlite::params;
 use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use tiny_http::{Header, Response};
 
 // ---------------------------------------------------------------------------
 // 渠道 CRUD + 测试
@@ -118,13 +120,13 @@ pub fn channels_delete(state: &AppState, id: i64) -> Resp {
 
 /// 渠道测试：锁外单次发送（允许测试停用渠道以验证连通性，设计 §6）
 pub fn channels_test(state: &AppState, id: i64) -> Resp {
-    let msg = OutMessage {
-        title: "蜂鸟测试消息".into(),
-        body: format!(
+    let msg = OutMessage::text(
+        "蜂鸟测试消息",
+        format!(
             "渠道 #{id} 连通性测试，时间 {}",
             chrono::Utc::now().format("%Y-%m-%d %H:%M:%S")
         ),
-    };
+    );
     let outcome = delivery::send_once(&state.db, &*state.sender, id, true, &msg);
     if outcome.missing {
         return err(404, "channel not found");
@@ -142,7 +144,7 @@ pub fn channels_test(state: &AppState, id: i64) -> Resp {
 }
 
 // ---------------------------------------------------------------------------
-// 模板 CRUD + 渲染预览
+// 模板 CRUD + 语法校验 + 渲染预览
 // ---------------------------------------------------------------------------
 
 fn template_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
@@ -152,16 +154,23 @@ fn template_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "title_tpl": r.get::<_, String>(2)?,
         "body_tpl": r.get::<_, String>(3)?,
         "variables": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(json!([])),
-        "created_at": r.get::<_, String>(5)?,
+        "format": r.get::<_, String>(5)?,
+        "created_at": r.get::<_, String>(6)?,
     }))
 }
 
 pub fn templates_list(state: &AppState) -> Resp {
     let rows = state.db.with_conn(|conn| {
         let mut stmt = conn
-            .prepare("SELECT id, name, title_tpl, body_tpl, variables_json, created_at FROM templates ORDER BY id")
+            .prepare(
+                "SELECT id, name, title_tpl, body_tpl, variables_json, format, created_at
+                 FROM templates ORDER BY id",
+            )
             .unwrap();
-        stmt.query_map([], template_row).unwrap().flatten().collect::<Vec<Value>>()
+        stmt.query_map([], template_row)
+            .unwrap()
+            .flatten()
+            .collect::<Vec<Value>>()
     });
     (200, json!({"templates": rows}), None)
 }
@@ -180,11 +189,22 @@ pub fn templates_create(state: &AppState, ctx: &ReqCtx) -> Resp {
     }
     let title_tpl = ctx.body["title_tpl"].as_str().unwrap_or("").to_string();
     let body_tpl = ctx.body["body_tpl"].as_str().unwrap_or("").to_string();
+    let format = match ctx.body.get("format").and_then(Value::as_str) {
+        Some(f) => match MessageFormat::from_input(f) {
+            Ok(fmt) => fmt,
+            Err(e) => return err(400, &e),
+        },
+        None => MessageFormat::Text,
+    };
+    if let Err(e) = tmpl::validate_syntax(&title_tpl, &body_tpl) {
+        return err(400, &e);
+    }
     let variables = ctx.body.get("variables").cloned().unwrap_or(json!([]));
     state.db.with_conn(|conn| {
         match conn.execute(
-            "INSERT INTO templates (user_id, name, title_tpl, body_tpl, variables_json) VALUES (1, ?1, ?2, ?3, ?4)",
-            params![name, title_tpl, body_tpl, variables.to_string()],
+            "INSERT INTO templates (user_id, name, title_tpl, body_tpl, variables_json, format)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+            params![name, title_tpl, body_tpl, variables.to_string(), format.as_str()],
         ) {
             Ok(_) => (200, json!({"id": conn.last_insert_rowid()}), None),
             Err(e) if is_constraint_err(&e) => err(409, "template name already exists"),
@@ -194,7 +214,36 @@ pub fn templates_create(state: &AppState, ctx: &ReqCtx) -> Resp {
 }
 
 pub fn templates_update(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
+    let fmt_override = match ctx.body.get("format") {
+        Some(v) => match v
+            .as_str()
+            .ok_or_else(|| "format must be text or markdown".to_string())
+            .and_then(MessageFormat::from_input)
+        {
+            Ok(f) => Some(f),
+            Err(e) => return err(400, &e),
+        },
+        None => None,
+    };
+
     let res = state.db.with_tx(|tx| {
+        let current: Option<(String, String)> = tx
+            .query_row(
+                "SELECT title_tpl, body_tpl FROM templates WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        let Some((cur_title, cur_body)) = current else {
+            return Err(err(404, "template not found"));
+        };
+        let next_title = ctx.body["title_tpl"].as_str().unwrap_or(&cur_title);
+        let next_body = ctx.body["body_tpl"].as_str().unwrap_or(&cur_body);
+        if ctx.body.get("title_tpl").is_some() || ctx.body.get("body_tpl").is_some() {
+            if let Err(e) = tmpl::validate_syntax(next_title, next_body) {
+                return Err(err(400, &e));
+            }
+        }
         if let Some(v) = ctx.body["name"].as_str() {
             match tx.execute("UPDATE templates SET name = ?1 WHERE id = ?2", params![v, id]) {
                 Ok(_) => {}
@@ -218,6 +267,13 @@ pub fn templates_update(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
                 params![v.to_string(), id],
             )
             .expect("update template variables");
+        }
+        if let Some(fmt) = fmt_override {
+            tx.execute(
+                "UPDATE templates SET format = ?1 WHERE id = ?2",
+                params![fmt.as_str(), id],
+            )
+            .expect("update template format");
         }
         Ok(())
     });
@@ -245,28 +301,41 @@ pub fn templates_delete(state: &AppState, id: i64) -> Resp {
     })
 }
 
-/// 渲染预览：传 variables 返回替换后的 title/body（设计 §5）
+/// 渲染预览：传 variables 返回替换后的 title/body/format（语法异常返回 400）
 pub fn templates_render(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
     let row = state.db.with_conn(|conn| {
         conn.query_row(
-            "SELECT title_tpl, body_tpl, variables_json FROM templates WHERE id = ?1",
+            "SELECT title_tpl, body_tpl, variables_json, format FROM templates WHERE id = ?1",
             params![id],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
                 ))
             },
         )
         .ok()
     });
-    let Some((title_tpl, body_tpl, vars_json)) = row else {
+    let Some((title_tpl, body_tpl, vars_json, fmt_str)) = row else {
         return err(404, "template not found");
     };
     let caller_vars = ctx.body.get("variables").unwrap_or(&Value::Null);
-    let msg = tmpl::render_message(&title_tpl, &body_tpl, &vars_json, caller_vars);
-    (200, json!({"title": msg.title, "body": msg.body}), None)
+    match tmpl::render_message_with_format(
+        &title_tpl,
+        &body_tpl,
+        &vars_json,
+        caller_vars,
+        MessageFormat::from_stored(&fmt_str),
+    ) {
+        Ok(msg) => (
+            200,
+            json!({"title": msg.title, "body": msg.body, "format": msg.format.as_str()}),
+            None,
+        ),
+        Err(e) => err(400, &e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -283,7 +352,13 @@ pub fn tasks_create(state: &AppState, ctx: &ReqCtx) -> Resp {
         return err(400, "bindings required");
     };
     let bindings = task::parse_bindings_input(bindings_arr);
-    match task::create(&state.db, name, &bindings, ctx.body.get("retry")) {
+    match task::create(
+        &state.db,
+        name,
+        &bindings,
+        ctx.body.get("retry"),
+        ctx.body.get("policy"),
+    ) {
         Ok(token) => (
             200,
             json!({"ok": true, "token": token, "note": "token 只显示这一次，请保存"}),
@@ -298,6 +373,7 @@ pub fn tasks_update(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
         name: ctx.body["name"].as_str(),
         enabled: ctx.body["enabled"].as_bool(),
         retry: ctx.body.get("retry"),
+        policy: ctx.body.get("policy"),
         bindings: ctx.body["bindings"].as_array().map(|a| task::parse_bindings_input(a)),
     };
     match task::update(&state.db, id, patch) {
@@ -333,12 +409,16 @@ pub fn tasks_test(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
 
     let mut results = Vec::new();
     for binding in bindings {
-        let msg = tmpl::render_message(
+        let msg = match tmpl::render_message_with_format(
             &binding.title_tpl,
             &binding.body_tpl,
             &binding.variables_json,
             test_vars,
-        );
+            binding.format,
+        ) {
+            Ok(m) => m,
+            Err(e) => return err(400, &e),
+        };
         for cid in binding.channel_ids {
             let outcome = delivery::send_once(&state.db, &*state.sender, cid, false, &msg);
             results.push(outcome.to_test_result_json(&binding.template_name));
@@ -348,7 +428,82 @@ pub fn tasks_test(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
 }
 
 // ---------------------------------------------------------------------------
-// 设置（站点样式 + 日志保留天数）与推送日志查询
+// 队列管理（查看 / 取消 / 手动立即触发）
+// ---------------------------------------------------------------------------
+
+pub fn queue_list(state: &AppState) -> Resp {
+    (200, crate::push::list_queue(&state.db), None)
+}
+
+pub fn queue_delete(state: &AppState, id: i64) -> Resp {
+    if crate::push::delete_queue_item(&state.db, id) {
+        (200, json!({"ok": true}), None)
+    } else {
+        err(404, "queue item not found")
+    }
+}
+
+pub fn queue_drain(state: &Arc<AppState>) -> Resp {
+    state.scheduler.wake();
+    crate::push::trigger_drain(state);
+    (200, json!({"ok": true, "triggered": true}), None)
+}
+
+// ---------------------------------------------------------------------------
+// 日志详情与一键重发
+// ---------------------------------------------------------------------------
+
+pub fn messages_detail(state: &AppState, id: i64) -> Resp {
+    match push_log::get_message_detail(&state.db, id) {
+        Some(detail) => (200, json!({"message": detail}), None),
+        None => err(404, "message not found"),
+    }
+}
+
+pub fn messages_replay(state: &Arc<AppState>, id: i64) -> Resp {
+    let Some(src) = push_log::load_replay_source(&state.db, id) else {
+        return err(404, "message not found");
+    };
+    let Some(channel_id) = src.channel_id else {
+        return err(400, "original log has no channel_id");
+    };
+    let msg = OutMessage {
+        title: src.title.clone(),
+        body: src.content.clone(),
+        format: src.format,
+    };
+    let outcome = delivery::send_once(&state.db, &*state.sender, channel_id, true, &msg);
+    let new_log_id = push_log::insert_standalone_log(
+        &state.db,
+        LogEntry {
+            task_id: src.task_id.unwrap_or(0),
+            template_id: src.template_id.unwrap_or(0),
+            channel_id,
+            title: &src.title,
+            body: &src.content,
+            ok: outcome.ok,
+            via_proxy: outcome.via_proxy,
+            error: outcome.error.as_deref(),
+            cost_ms: outcome.cost_ms,
+            retries: 0,
+        },
+    );
+    (
+        200,
+        json!({
+            "ok": outcome.ok,
+            "log_id": new_log_id,
+            "channel": outcome.channel_name,
+            "via_proxy": outcome.via_proxy,
+            "error": outcome.error,
+            "cost_ms": outcome.cost_ms,
+        }),
+        None,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 设置（站点样式 + 保留天数校验）与在线热备份下载
 // ---------------------------------------------------------------------------
 
 const SETTING_DEFAULTS: &[(&str, &str)] = &[
@@ -358,6 +513,18 @@ const SETTING_DEFAULTS: &[(&str, &str)] = &[
     ("theme_color", "#16a34a"),
     ("log_retention_days", push_log::DEFAULT_RETENTION_DAYS_STR),
 ];
+
+fn validate_retention_days(v: &Value) -> Result<String, String> {
+    let parsed = match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    match parsed {
+        Some(d) if (1..=3650).contains(&d) => Ok(d.to_string()),
+        _ => Err("log_retention_days must be an integer in 1..=3650".into()),
+    }
+}
 
 pub fn settings_get(state: &AppState) -> Resp {
     let out = state.db.with_conn(|conn| {
@@ -382,9 +549,16 @@ pub fn settings_put(state: &AppState, ctx: &ReqCtx) -> Resp {
             if !SETTING_DEFAULTS.iter().any(|(allowed, _)| allowed == k) {
                 return Err(err(400, &format!("unknown setting: {k}")));
             }
-            let val = match v {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
+            let val = if k == "log_retention_days" {
+                match validate_retention_days(v) {
+                    Ok(s) => s,
+                    Err(e) => return Err(err(400, &e)),
+                }
+            } else {
+                match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                }
             };
             tx.execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -399,6 +573,56 @@ pub fn settings_put(state: &AppState, ctx: &ReqCtx) -> Resp {
         Ok(()) => (200, json!({"ok": true}), None),
         Err(resp) => resp,
     }
+}
+
+struct TempBackupFile(PathBuf);
+
+impl TempBackupFile {
+    fn new() -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "hb-backup-{}-{}.db",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        Self(path)
+    }
+}
+
+impl Drop for TempBackupFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+    }
+}
+
+/// 在线 SQLite 热备份下载：VACUUM INTO 临时文件（短锁）→ 锁外读盘 → Drop 自动清理临时文件
+pub fn settings_backup(state: &AppState) -> Response<std::io::Cursor<Vec<u8>>> {
+    let tmp = TempBackupFile::new();
+    if let Err(e) = state.db.backup_to(&tmp.0) {
+        return crate::api_auth::into_response(err(500, &e));
+    }
+    let bytes = match std::fs::read(&tmp.0) {
+        Ok(b) => b,
+        Err(e) => {
+            return crate::api_auth::into_response(err(500, &format!("read backup failed: {e}")))
+        }
+    };
+    let filename = format!(
+        "hummingbird-backup-{}.db",
+        chrono::Utc::now().format("%Y%m%d-%H%M%S")
+    );
+    let disp = Header::from_bytes(
+        &b"Content-Disposition"[..],
+        format!("attachment; filename=\"{filename}\"").as_bytes(),
+    )
+    .unwrap();
+    Response::from_data(bytes)
+        .with_status_code(200)
+        .with_header(ctype("application/octet-stream"))
+        .with_header(disp)
 }
 
 /// 推送日志查询（兼作异步重试 drain 触发点）
@@ -419,30 +643,130 @@ mod tests {
     use crate::db::TempDb;
     use crate::delivery::test_support::FakeChannelSender;
 
-    #[test]
-    fn templates_update_duplicate_name_returns_409() {
-        let tmp = TempDb::new("tpl-dup");
+    fn test_state(sender: Arc<dyn delivery::ChannelSender>) -> (TempDb, Arc<AppState>) {
+        let tmp = TempDb::new("admin-test");
         let db_path = tmp.db.with_conn(|c| c.path().unwrap_or("").to_string());
-        let state = AppState {
-            db: crate::db::init(&db_path),
-            lockout: crate::auth::Lockout::default(),
-            cfg: crate::config::Config { db_path, bind_addr: String::new() },
-            sender: Arc::new(FakeChannelSender::with_script(vec![])),
-        };
-        let mk_ctx = |body: Value| ReqCtx {
+        let state = AppState::new(
+            crate::db::init(&db_path),
+            crate::config::Config {
+                db_path,
+                bind_addr: String::new(),
+                metrics_token: None,
+            },
+            sender,
+        );
+        (tmp, state)
+    }
+
+    fn mk_ctx(body: Value) -> ReqCtx {
+        ReqCtx {
             method: "POST".into(),
-            path: "/api/templates".into(),
+            path: String::new(),
             query: String::new(),
             body,
             ip: String::new(),
             user_agent: String::new(),
             session_token: None,
             bearer_token: None,
-        };
-        assert_eq!(templates_create(&state, &mk_ctx(json!({"name": "a"}))).0, 200);
+            has_xhr_header: true,
+        }
+    }
+
+    #[test]
+    fn templates_update_duplicate_name_and_syntax_validation() {
+        let (_tmp, state) = test_state(Arc::new(FakeChannelSender::with_script(vec![])));
+        assert_eq!(
+            templates_create(&state, &mk_ctx(json!({"name": "a", "format": "markdown"}))).0,
+            200
+        );
         assert_eq!(templates_create(&state, &mk_ctx(json!({"name": "b"}))).0, 200);
+        // 列表回传 format
+        let (_, listed, _) = templates_list(&state);
+        assert_eq!(listed["templates"][0]["format"], "markdown");
+        assert_eq!(listed["templates"][1]["format"], "text");
+        // 非法语法拒绝
+        assert_eq!(
+            templates_create(&state, &mk_ctx(json!({"name": "bad", "body_tpl": "{% if x %}"}))).0,
+            400
+        );
         let (code, body, _) = templates_update(&state, 2, &mk_ctx(json!({"name": "a"})));
         assert_eq!(code, 409);
         assert!(body["error"].as_str().unwrap().contains("already exists"));
+    }
+
+    #[test]
+    fn settings_put_validates_log_retention_days_atomically() {
+        let (_tmp, state) = test_state(Arc::new(FakeChannelSender::with_script(vec![])));
+        let (c1, _, _) = settings_put(
+            &state,
+            &mk_ctx(json!({"site_title": "ShouldRollback", "log_retention_days": "abc"})),
+        );
+        assert_eq!(c1, 400);
+        let (c2, _, _) = settings_put(&state, &mk_ctx(json!({"log_retention_days": "0"})));
+        assert_eq!(c2, 400);
+        let (c3, _, _) = settings_put(&state, &mk_ctx(json!({"log_retention_days": "9999"})));
+        assert_eq!(c3, 400);
+        let (_, got, _) = settings_get(&state);
+        assert_eq!(got["settings"]["site_title"], "蜂鸟 Hummingbird");
+        assert_eq!(got["settings"]["log_retention_days"], "90");
+
+        let (ok, _, _) = settings_put(&state, &mk_ctx(json!({"log_retention_days": 30})));
+        assert_eq!(ok, 200);
+        let (_, got2, _) = settings_get(&state);
+        assert_eq!(got2["settings"]["log_retention_days"], "30");
+    }
+
+    #[test]
+    fn message_replay_sends_and_writes_new_log() {
+        let sender = Arc::new(FakeChannelSender::with_script(vec![FakeChannelSender::ok()]));
+        let (_tmp, state) = test_state(sender.clone());
+        let cid = state.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO channels (user_id, type, name, config_json, enabled)
+                 VALUES (1, 'webhook', 'h', '{\"url\":\"http://127.0.0.1:1/h\"}', 1)",
+                [],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        });
+        let orig_id = push_log::insert_standalone_log(
+            &state.db,
+            LogEntry {
+                task_id: 1,
+                template_id: 1,
+                channel_id: cid,
+                title: "orig-t".into(),
+                body: &"x".repeat(100),
+                ok: false,
+                via_proxy: false,
+                error: Some("err"),
+                cost_ms: 5,
+                retries: 0,
+            },
+        );
+        let (code, body, _) = messages_replay(&state, orig_id);
+        assert_eq!(code, 200);
+        assert_eq!(body["ok"], true);
+        assert!(body["log_id"].as_i64().unwrap() > orig_id);
+        assert_eq!(sender.calls(), 1);
+    }
+
+    #[test]
+    fn settings_backup_returns_valid_sqlite_and_cleans_temp_file() {
+        let (_tmp, state) = test_state(Arc::new(FakeChannelSender::with_script(vec![])));
+        let resp = settings_backup(&state);
+        assert_eq!(resp.status_code().0, 200);
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).unwrap();
+        assert!(bytes.starts_with(b"SQLite format 3\0"));
+
+        // 写回临时路径验证可被 SQLite 正常打开
+        let verify = TempBackupFile::new();
+        std::fs::write(&verify.0, &bytes).unwrap();
+        let conn = rusqlite::Connection::open(&verify.0).unwrap();
+        let cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 1);
     }
 }

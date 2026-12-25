@@ -5,7 +5,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::sync::Mutex;
 
 /// 当前代码支持的最高数据库 schema 版本（PRAGMA user_version）
-const CURRENT_SCHEMA_VERSION: i32 = 1;
+const CURRENT_SCHEMA_VERSION: i32 = 2;
 
 pub struct Db(Mutex<Connection>);
 
@@ -25,6 +25,30 @@ impl Db {
             tx.commit().expect("commit sqlite tx");
         }
         res
+    }
+
+    /// 词法短锁执行 SQLite 在线热备份（VACUUM INTO 目标路径），调用方负责在锁外读盘与清理临时文件
+    pub fn backup_to(&self, dest: &std::path::Path) -> Result<(), String> {
+        let dest_str = dest
+            .to_str()
+            .ok_or_else(|| "backup path is not valid UTF-8".to_string())?
+            .to_string();
+        self.with_conn(|conn| {
+            conn.execute("VACUUM INTO ?1", [&dest_str])
+                .map_err(|e| format!("vacuum into failed: {e}"))?;
+            Ok(())
+        })
+    }
+
+    /// 清理已过期 session 记录，返回删除行数
+    pub fn prune_expired_sessions(&self) -> usize {
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM sessions WHERE expires_at <= datetime('now')",
+                [],
+            )
+            .unwrap_or(0)
+        })
     }
 
     #[cfg(test)]
@@ -69,6 +93,7 @@ CREATE TABLE IF NOT EXISTS templates (
     title_tpl      TEXT NOT NULL DEFAULT '',
     body_tpl       TEXT NOT NULL DEFAULT '',
     variables_json TEXT NOT NULL DEFAULT '[]',
+    format         TEXT NOT NULL DEFAULT 'text',
     created_at     TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (user_id, name)
 );
@@ -83,16 +108,19 @@ CREATE TABLE IF NOT EXISTS tasks (
     token_last_used_at TEXT,
     -- 失败重试配置快照（openspec add-push-retry；默认值由 retry::DEFAULT_JSON 单一来源注入）
     retry_json         TEXT NOT NULL DEFAULT '__RETRY_DEFAULT__',
+    -- 去重冷却与静默时段策略（openspec expand-gateway-capabilities）
+    policy_json        TEXT NOT NULL DEFAULT '{"cooldown_secs":0,"quiet_hours":null}',
     created_at         TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at         TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (user_id, name)
 );
 
 CREATE TABLE IF NOT EXISTS task_bindings (
-    id                INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id           INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    template_id       INTEGER NOT NULL REFERENCES templates(id),
-    channel_ids_json  TEXT NOT NULL DEFAULT '[]',
+    id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id                   INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    template_id               INTEGER NOT NULL REFERENCES templates(id),
+    channel_ids_json          TEXT NOT NULL DEFAULT '[]',
+    fallback_channel_ids_json TEXT NOT NULL DEFAULT '[]',
     UNIQUE (task_id, template_id)
 );
 
@@ -105,6 +133,7 @@ CREATE TABLE IF NOT EXISTS push_logs (
     channel_id    INTEGER,
     title         TEXT NOT NULL DEFAULT '',
     content_brief TEXT NOT NULL DEFAULT '',
+    content_full  TEXT NOT NULL DEFAULT '',
     status        TEXT NOT NULL,
     via_proxy     INTEGER NOT NULL DEFAULT 0,
     error         TEXT,
@@ -137,9 +166,33 @@ CREATE TABLE IF NOT EXISTS retry_queue (
     base_ms       INTEGER NOT NULL,
     next_retry_at TEXT NOT NULL,
     last_error    TEXT,
+    kind          TEXT NOT NULL DEFAULT 'retry',
     created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_retry_queue_due ON retry_queue (next_retry_at);
+"#;
+
+/// 失联告警（Heartbeat / Dead Man's Switch）表与状态索引，供全新建库与 migrate_v2 共用。
+const HEARTBEATS_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS heartbeats (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL,
+    name          TEXT NOT NULL,
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    token_hash    TEXT NOT NULL UNIQUE,
+    token_prefix  TEXT NOT NULL,
+    task_id       INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    template_id   INTEGER NOT NULL REFERENCES templates(id),
+    interval_secs INTEGER NOT NULL,
+    grace_secs    INTEGER NOT NULL DEFAULT 60,
+    status        TEXT NOT NULL DEFAULT 'pending',
+    last_ping_at  TEXT,
+    last_alert_at TEXT,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (user_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_heartbeats_enabled_status ON heartbeats (enabled, status);
 "#;
 
 /// 打开数据库：应用 pragma、执行建表或版本化迁移；首次运行时引导创建 admin 账号
@@ -240,6 +293,8 @@ fn apply_schema_and_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("apply base schema: {e}"))?;
         tx.execute_batch(RETRY_QUEUE_DDL)
             .map_err(|e| format!("apply retry_queue schema: {e}"))?;
+        tx.execute_batch(HEARTBEATS_DDL)
+            .map_err(|e| format!("apply heartbeats schema: {e}"))?;
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
             .map_err(|e| format!("set user_version: {e}"))?;
         tx.commit().map_err(|e| format!("commit base schema: {e}"))?;
@@ -252,9 +307,14 @@ fn apply_schema_and_migrations(conn: &mut Connection) -> Result<(), String> {
         tx.pragma_update(None, "user_version", 1)
             .map_err(|e| format!("set user_version=1: {e}"))?;
     }
-    // 未来新增 v2+ 迁移时：
-    // 1. 将 CURRENT_SCHEMA_VERSION 递增到 2；
-    // 2. 在此处追加 `if ver < 2 { migrate_v2(&tx)?; tx.pragma_update(None, "user_version", 2)?; }`；
+    if ver < 2 {
+        migrate_v2(&tx).map_err(|e| format!("migrate v2: {e}"))?;
+        tx.pragma_update(None, "user_version", 2)
+            .map_err(|e| format!("set user_version=2: {e}"))?;
+    }
+    // 未来新增 v3+ 迁移时：
+    // 1. 将 CURRENT_SCHEMA_VERSION 递增到 3；
+    // 2. 在此处追加 `if ver < 3 { migrate_v3(&tx)?; tx.pragma_update(None, "user_version", 3)?; }`；
     // 3. 若某迁移需要重建表并临时关闭 foreign_keys，须在事务外切换 PRAGMA foreign_keys（SQLite 在事务内会忽略该设置）。
 
     tx.commit().map_err(|e| format!("commit migration tx: {e}"))?;
@@ -276,6 +336,32 @@ fn migrate_v1(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     if !has_column(tx, "push_logs", "retries")? {
         tx.execute_batch("ALTER TABLE push_logs ADD COLUMN retries INTEGER NOT NULL DEFAULT 0")?;
     }
+    Ok(())
+}
+
+/// v1 -> v2 迁移：为降噪策略、主备降级、模板格式、完整正文、队列类型与失联告警补齐增量列/表。
+/// 全程幂等：通过 PRAGMA table_info 与 CREATE TABLE IF NOT EXISTS 兼容中断或半升级库。
+fn migrate_v2(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    if !has_column(tx, "tasks", "policy_json")? {
+        tx.execute_batch(
+            r#"ALTER TABLE tasks ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{"cooldown_secs":0,"quiet_hours":null}'"#,
+        )?;
+    }
+    if !has_column(tx, "task_bindings", "fallback_channel_ids_json")? {
+        tx.execute_batch(
+            "ALTER TABLE task_bindings ADD COLUMN fallback_channel_ids_json TEXT NOT NULL DEFAULT '[]'",
+        )?;
+    }
+    if !has_column(tx, "templates", "format")? {
+        tx.execute_batch("ALTER TABLE templates ADD COLUMN format TEXT NOT NULL DEFAULT 'text'")?;
+    }
+    if !has_column(tx, "push_logs", "content_full")? {
+        tx.execute_batch("ALTER TABLE push_logs ADD COLUMN content_full TEXT NOT NULL DEFAULT ''")?;
+    }
+    if !has_column(tx, "retry_queue", "kind")? {
+        tx.execute_batch("ALTER TABLE retry_queue ADD COLUMN kind TEXT NOT NULL DEFAULT 'retry'")?;
+    }
+    tx.execute_batch(HEARTBEATS_DDL)?;
     Ok(())
 }
 
@@ -452,7 +538,14 @@ CREATE TABLE IF NOT EXISTS settings (
             assert!(has_table(conn, "retry_queue").unwrap());
             assert!(has_index(conn, "idx_retry_queue_due"));
             assert!(has_column(conn, "tasks", "retry_json").unwrap());
+            assert!(has_column(conn, "tasks", "policy_json").unwrap());
+            assert!(has_column(conn, "task_bindings", "fallback_channel_ids_json").unwrap());
+            assert!(has_column(conn, "templates", "format").unwrap());
             assert!(has_column(conn, "push_logs", "retries").unwrap());
+            assert!(has_column(conn, "push_logs", "content_full").unwrap());
+            assert!(has_column(conn, "retry_queue", "kind").unwrap());
+            assert!(has_table(conn, "heartbeats").unwrap());
+            assert!(has_index(conn, "idx_heartbeats_enabled_status"));
             let users: i64 = conn
                 .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
                 .unwrap();
@@ -788,5 +881,165 @@ CREATE TABLE IF NOT EXISTS settings (
             err.contains("newer than supported version"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn upgrade_from_v1_adds_v2_columns_and_heartbeats_table() {
+        let tmp = TempPath::new("db-upgrade-v1");
+        {
+            let conn = Connection::open(tmp.as_str()).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            conn.execute_batch(V0_1_0_SCHEMA).unwrap();
+            conn.execute_batch(RETRY_QUEUE_DDL).unwrap();
+            // 退回 v1 列集合：移除 v2 新增的 retry_queue.kind（直接重建 v1 表）
+            conn.execute_batch(
+                "DROP TABLE retry_queue;
+                 CREATE TABLE retry_queue (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id       INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    template_id   INTEGER,
+                    channel_id    INTEGER,
+                    title         TEXT NOT NULL,
+                    body          TEXT NOT NULL,
+                    attempts      INTEGER NOT NULL,
+                    max_retries   INTEGER NOT NULL,
+                    base_ms       INTEGER NOT NULL,
+                    next_retry_at TEXT NOT NULL,
+                    last_error    TEXT,
+                    created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+                 );
+                 CREATE INDEX idx_retry_queue_due ON retry_queue (next_retry_at);",
+            )
+            .unwrap();
+            let default_json = crate::retry::DEFAULT_JSON.replace('\'', "''");
+            conn.execute_batch(&format!(
+                "ALTER TABLE tasks ADD COLUMN retry_json TEXT NOT NULL DEFAULT '{default_json}';
+                 ALTER TABLE push_logs ADD COLUMN retries INTEGER NOT NULL DEFAULT 0;"
+            ))
+            .unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute(
+                "INSERT INTO users (id, username, password_hash) VALUES (1, 'admin', 'h')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO templates (id, user_id, name, title_tpl, body_tpl)
+                 VALUES (1, 1, 't1', 'T', 'B')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tasks (id, user_id, name, token_hash, token_prefix)
+                 VALUES (1, 1, 'k1', 'hash1', 'hb_1')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO task_bindings (task_id, template_id, channel_ids_json)
+                 VALUES (1, 1, '[1]')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO push_logs (id, user_id, task_id, title, content_brief, status, retries)
+                 VALUES (1, 1, 1, 'old', 'old-brief', 'ok', 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO retry_queue (task_id, template_id, channel_id, title, body,
+                                          attempts, max_retries, base_ms, next_retry_at)
+                 VALUES (1, 1, 1, 'rt', 'rb', 1, 3, 1000, datetime('now', '+60 seconds'))",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = init(tmp.as_str());
+        db.with_conn(|conn| {
+            assert_eq!(read_user_version(conn).unwrap(), CURRENT_SCHEMA_VERSION);
+            assert!(has_table(conn, "heartbeats").unwrap());
+            assert!(has_index(conn, "idx_heartbeats_enabled_status"));
+            let policy: String = conn
+                .query_row("SELECT policy_json FROM tasks WHERE id = 1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(policy, r#"{"cooldown_secs":0,"quiet_hours":null}"#);
+            let fallback: String = conn
+                .query_row(
+                    "SELECT fallback_channel_ids_json FROM task_bindings WHERE task_id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(fallback, "[]");
+            let format: String = conn
+                .query_row("SELECT format FROM templates WHERE id = 1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(format, "text");
+            let content_full: String = conn
+                .query_row("SELECT content_full FROM push_logs WHERE id = 1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(content_full, "");
+            let kind: String = conn
+                .query_row("SELECT kind FROM retry_queue WHERE task_id = 1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(kind, "retry");
+        });
+    }
+
+    #[test]
+    fn backup_to_creates_readable_sqlite_copy() {
+        let src = TempPath::new("db-backup-src");
+        let dst = TempPath::new("db-backup-dst");
+        let db = init(src.as_str());
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('backup_marker', 'ok')",
+                [],
+            )
+            .unwrap();
+        });
+        db.backup_to(&dst.0).expect("backup_to should succeed");
+        assert!(db.is_unlocked());
+        let backup_conn = Connection::open(dst.as_str()).unwrap();
+        let marker: String = backup_conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'backup_marker'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(marker, "ok");
+        assert_eq!(read_user_version(&backup_conn).unwrap(), CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn prune_expired_sessions_removes_only_expired() {
+        let tmp = TempPath::new("db-prune-sessions");
+        let db = init(tmp.as_str());
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO sessions (token_hash, user_id, expires_at)
+                 VALUES ('expired_1', 1, datetime('now', '-1 hour'))",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions (token_hash, user_id, expires_at)
+                 VALUES ('valid_1', 1, datetime('now', '+1 hour'))",
+                [],
+            )
+            .unwrap();
+        });
+        let removed = db.prune_expired_sessions();
+        assert_eq!(removed, 1);
+        db.with_conn(|conn| {
+            let left: i64 = conn
+                .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(left, 1);
+        });
     }
 }

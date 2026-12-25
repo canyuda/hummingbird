@@ -1,6 +1,7 @@
 // 推送日志与批次 module（#c3）：统一批次终态写入、80 字摘要、首行 batch_id 回填、
 // 默认 90 天保留懒清理，以及管理台日志列表/概览查询口径。
 
+use crate::channels::MessageFormat;
 use crate::db::Db;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -31,8 +32,8 @@ fn insert_log_row(conn: &Connection, batch_id: Option<i64>, entry: &LogEntry<'_>
     let brief = content_brief(entry.body);
     conn.execute(
         "INSERT INTO push_logs (user_id, task_id, template_id, batch_id, channel_id,
-                                title, content_brief, status, via_proxy, error, cost_ms, retries)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                title, content_brief, content_full, status, via_proxy, error, cost_ms, retries)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             entry.task_id,
             entry.template_id,
@@ -40,6 +41,7 @@ fn insert_log_row(conn: &Connection, batch_id: Option<i64>, entry: &LogEntry<'_>
             entry.channel_id,
             entry.title,
             brief,
+            entry.body,
             if entry.ok { "ok" } else { "failed" },
             entry.via_proxy as i64,
             entry.error,
@@ -49,6 +51,90 @@ fn insert_log_row(conn: &Connection, batch_id: Option<i64>, entry: &LogEntry<'_>
     )
     .expect("insert push_log");
     conn.last_insert_rowid()
+}
+
+/// 独立单条日志落库（供重发等不隶属于现有推送批次的场景使用）
+pub fn insert_standalone_log(db: &Db, entry: LogEntry<'_>) -> i64 {
+    let mut rec = BatchRecorder::new();
+    rec.record(db, entry)
+}
+
+/// 日志详情查询：content_full 为空（升级前存量日志）时平滑回退至 content_brief
+pub fn get_message_detail(db: &Db, id: i64) -> Option<Value> {
+    db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT p.id, p.batch_id, p.title, p.content_brief, p.content_full,
+                    p.status, p.via_proxy, p.error, p.cost_ms, p.created_at,
+                    p.task_id, p.template_id, p.channel_id, t.name, c.name, p.retries
+             FROM push_logs p
+             LEFT JOIN tasks t ON t.id = p.task_id
+             LEFT JOIN channels c ON c.id = p.channel_id
+             WHERE p.id = ?1",
+            params![id],
+            |r| {
+                let brief: String = r.get(3)?;
+                let full: String = r.get(4)?;
+                let content = if full.is_empty() { brief.clone() } else { full.clone() };
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "batch_id": r.get::<_, Option<i64>>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "content_brief": brief,
+                    "content_full": full,
+                    "content": content,
+                    "status": r.get::<_, String>(5)?,
+                    "via_proxy": r.get::<_, i64>(6)? != 0,
+                    "error": r.get::<_, Option<String>>(7)?,
+                    "cost_ms": r.get::<_, i64>(8)?,
+                    "created_at": r.get::<_, String>(9)?,
+                    "task_id": r.get::<_, Option<i64>>(10)?,
+                    "template_id": r.get::<_, Option<i64>>(11)?,
+                    "channel_id": r.get::<_, Option<i64>>(12)?,
+                    "task": r.get::<_, Option<String>>(13)?,
+                    "channel": r.get::<_, Option<String>>(14)?,
+                    "retries": r.get::<_, i64>(15)?,
+                }))
+            },
+        )
+        .ok()
+    })
+}
+
+/// 日志一键重发来源快照
+pub struct ReplaySource {
+    pub task_id: Option<i64>,
+    pub template_id: Option<i64>,
+    pub channel_id: Option<i64>,
+    pub title: String,
+    pub content: String,
+    pub format: MessageFormat,
+}
+
+pub fn load_replay_source(db: &Db, id: i64) -> Option<ReplaySource> {
+    db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT p.task_id, p.template_id, p.channel_id, p.title, p.content_brief, p.content_full,
+                    COALESCE(t.format, 'text')
+             FROM push_logs p
+             LEFT JOIN templates t ON t.id = p.template_id
+             WHERE p.id = ?1",
+            params![id],
+            |r| {
+                let brief: String = r.get(4)?;
+                let full: String = r.get(5)?;
+                let fmt: String = r.get(6)?;
+                Ok(ReplaySource {
+                    task_id: r.get(0)?,
+                    template_id: r.get(1)?,
+                    channel_id: r.get(2)?,
+                    title: r.get(3)?,
+                    content: if full.is_empty() { brief } else { full },
+                    format: MessageFormat::from_stored(&fmt),
+                })
+            },
+        )
+        .ok()
+    })
 }
 
 /// 同一次推送调用内的批次日志记录器：首条落库行（含渠道缺失）自动回填为 batch_id
@@ -394,5 +480,51 @@ mod tests {
         assert_eq!(ov["today_ok"], 1);
         assert_eq!(ov["today_failed"], 1);
         assert_eq!(ov["pending_retries"], 0);
+    }
+
+    #[test]
+    fn message_detail_returns_full_body_and_falls_back_for_legacy_rows() {
+        let tmp = TempDb::new("push-log-detail");
+        let long_body = "中".repeat(120);
+        let id = insert_standalone_log(
+            &tmp.db,
+            LogEntry {
+                task_id: 1,
+                template_id: 1,
+                channel_id: 1,
+                title: "长正文".into(),
+                body: &long_body,
+                ok: false,
+                via_proxy: false,
+                error: Some("upstream timeout"),
+                cost_ms: 45,
+                retries: 1,
+            },
+        );
+        let detail = get_message_detail(&tmp.db, id).expect("detail should exist");
+        assert_eq!(detail["content"], long_body);
+        assert_eq!(detail["content_brief"].as_str().unwrap().chars().count(), 80);
+        assert_eq!(detail["error"], "upstream timeout");
+
+        // 升级前历史行：content_full 为空 → 自动回退至 content_brief
+        tmp.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO push_logs (user_id, task_id, template_id, batch_id, channel_id,
+                                        title, content_brief, content_full, status)
+                 VALUES (1, 1, 1, 99, 1, 'legacy', 'legacy-brief', '', 'ok')",
+                [],
+            )
+            .unwrap();
+        });
+        let legacy_id = tmp.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id FROM push_logs WHERE title = 'legacy'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        });
+        let legacy_detail = get_message_detail(&tmp.db, legacy_id).unwrap();
+        assert_eq!(legacy_detail["content"], "legacy-brief");
     }
 }
