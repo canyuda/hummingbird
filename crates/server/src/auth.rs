@@ -50,6 +50,21 @@ pub fn gen_task_token() -> String {
     format!("hb{}", to_hex(&bytes))
 }
 
+/// 一次性签发令牌：明文仅在创建或轮换时返回一次，库内仅存 SHA-256 哈希与前 8 位前缀
+#[derive(Debug, Clone)]
+pub struct IssuedToken {
+    pub plaintext: String,
+    pub hash: String,
+    pub prefix: String,
+}
+
+pub fn issue_token() -> IssuedToken {
+    let plaintext = gen_task_token();
+    let hash = sha256_hex(&plaintext);
+    let prefix = plaintext.chars().take(8).collect();
+    IssuedToken { plaintext, hash, prefix }
+}
+
 pub fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
@@ -137,6 +152,15 @@ mod tests {
         assert!(!lockout.is_locked("admin", "10.0.0.1"));
         assert!(!lockout.is_locked("admin", "10.0.0.2"));
         assert!(!lockout.is_locked("other", "10.0.0.1"));
+    }
+
+    #[test]
+    fn issue_token_returns_hb_prefix_and_matching_sha256() {
+        let issued = issue_token();
+        assert!(issued.plaintext.starts_with("hb"));
+        assert_eq!(issued.plaintext.len(), 66);
+        assert_eq!(issued.prefix, &issued.plaintext[..8]);
+        assert_eq!(issued.hash, sha256_hex(&issued.plaintext));
     }
 
     #[test]

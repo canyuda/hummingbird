@@ -14,6 +14,7 @@ pub mod metrics;
 pub mod noise;
 pub mod push;
 pub mod push_log;
+pub mod queue;
 pub mod retry;
 pub mod scheduler;
 pub mod task;
@@ -185,7 +186,7 @@ pub fn spawn_scheduler(state: Arc<AppState>, max_wait: Duration) -> scheduler::S
     let ctrl = Arc::clone(&state.scheduler);
     let last_housekeep = Mutex::new(Instant::now() - Duration::from_secs(3600));
     scheduler::spawn(ctrl, max_wait, move || {
-        push::drain(&state);
+        queue::drain(&state);
         heartbeat::scan_overdue(&state);
         let should_clean = {
             let mut last = last_housekeep.lock().unwrap();
@@ -207,7 +208,7 @@ pub fn spawn_scheduler(state: Arc<AppState>, max_wait: Duration) -> scheduler::S
                 );
             }
         }
-        push::next_due_wait(&state.db, max_wait)
+        queue::next_due_wait(&state.db, max_wait)
     })
 }
 
@@ -410,15 +411,15 @@ fn admin_dispatch(
         }
     } else if path == "/api/heartbeats" {
         match m {
-            "GET" => heartbeat::list(state),
-            "POST" => heartbeat::create(state, ctx),
+            "GET" => api_admin::heartbeats_list(state),
+            "POST" => api_admin::heartbeats_create(state, ctx),
             _ => err(405, "method not allowed"),
         }
     } else if let Some((id, action)) = path_id_action(path, "/api/heartbeats/") {
         match (m, action) {
-            ("PUT", "") => heartbeat::update(state, id, ctx),
-            ("DELETE", "") => heartbeat::delete(state, id),
-            ("POST", "token/regenerate") => heartbeat::regenerate_token(state, id),
+            ("PUT", "") => api_admin::heartbeats_update(state, id, ctx),
+            ("DELETE", "") => api_admin::heartbeats_delete(state, id),
+            ("POST", "token/regenerate") => api_admin::heartbeats_regenerate(state, id),
             _ => err(400, "bad path"),
         }
     } else if path == "/api/queue" {

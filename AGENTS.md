@@ -23,7 +23,7 @@ cd web && npm run build      # 仅改前端时；产物输出 web/dist，经 rus
 
 ## 约定
 
-- 代码注释与文档用中文；注释中的"设计 §x"指向 `docs/自研消息网关设计文档.md`（v0.13，**改 auth / push / channels 等敏感区域前先读对应章节**）；纯领域术语定义见根目录 `CONTEXT.md`。
+- 代码注释与文档用中文；注释中的"设计 §x"指向 `docs/自研消息网关设计文档.md`（v0.14，**改 auth / push / channels 等敏感区域前先读对应章节**）；纯领域术语定义见根目录 `CONTEXT.md`。
 - 前端为极简 Vue3（纯 JS，无 router/pinia）：`web/src/App.vue` 负责外壳与会话/请求封装，各页面可拆分为 `web/src/components/*.vue`，最终仍打包为单份内嵌 `web/dist`。
 - `web/dist` 构建产物**有意入库**（保证 cargo build 开箱即用）：改前端后需重新构建并连同 dist 一起提交，不要把它加进 .gitignore。`*.db` 运行期数据绝不入库。
 - README 为中英双语（README.md / README.en.md），更新时两份保持同步。

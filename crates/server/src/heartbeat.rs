@@ -2,40 +2,45 @@
 // 复用既有 Task + Template 发送失联（status="down"）与恢复（status="recovered"）通知；
 // 心跳令牌与任务令牌独立，库内仅保存 SHA-256 哈希。
 
-use crate::api_auth::{err, Resp};
+use crate::api_auth::{err, DomainError, Resp};
 use crate::auth;
+use crate::db::{self, Db};
 use crate::http::ReqCtx;
 use crate::push;
 use crate::AppState;
-use rusqlite::params;
+use rusqlite::{params, Transaction};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-const MAX_INTERVAL_SECS: i64 = 2_592_000; // 30 天
-const MAX_GRACE_SECS: i64 = 86_400; // 24 小时
+pub const MAX_INTERVAL_SECS: i64 = 2_592_000; // 30 天
+pub const MAX_GRACE_SECS: i64 = 86_400; // 24 小时
 
-fn is_constraint_err(e: &rusqlite::Error) -> bool {
-    matches!(
-        e,
-        rusqlite::Error::SqliteFailure(err, _) if err.code == rusqlite::ErrorCode::ConstraintViolation
-    )
+pub struct HeartbeatCreate<'a> {
+    pub name: &'a str,
+    pub enabled: bool,
+    pub task_id: i64,
+    pub template_id: i64,
+    pub interval_secs: i64,
+    pub grace_secs: i64,
 }
 
-fn issue_token() -> (String, String, String) {
-    let token = auth::gen_task_token();
-    let hash = auth::sha256_hex(&token);
-    let prefix = token.chars().take(8).collect::<String>();
-    (token, hash, prefix)
+pub struct HeartbeatUpdate<'a> {
+    pub name: Option<&'a str>,
+    pub enabled: Option<bool>,
+    pub task_id: Option<i64>,
+    pub template_id: Option<i64>,
+    pub interval_secs: Option<i64>,
+    pub grace_secs: Option<i64>,
 }
 
-fn ensure_bound(conn: &rusqlite::Connection, task_id: i64, template_id: i64) -> Result<(), Resp> {
-    let task_exists: i64 = conn
+fn ensure_bound(tx: &Transaction<'_>, task_id: i64, template_id: i64) -> Result<(), DomainError> {
+    let task_exists: i64 = tx
         .query_row("SELECT COUNT(*) FROM tasks WHERE id = ?1", params![task_id], |r| r.get(0))
         .unwrap_or(0);
     if task_exists == 0 {
-        return Err(err(400, "task not found"));
+        return Err(DomainError::BadRequest("task not found".into()));
     }
-    let tpl_exists: i64 = conn
+    let tpl_exists: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM templates WHERE id = ?1",
             params![template_id],
@@ -43,9 +48,9 @@ fn ensure_bound(conn: &rusqlite::Connection, task_id: i64, template_id: i64) -> 
         )
         .unwrap_or(0);
     if tpl_exists == 0 {
-        return Err(err(400, "template not found"));
+        return Err(DomainError::BadRequest("template not found".into()));
     }
-    let bound: i64 = conn
+    let bound: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM task_bindings WHERE task_id = ?1 AND template_id = ?2",
             params![task_id, template_id],
@@ -53,13 +58,13 @@ fn ensure_bound(conn: &rusqlite::Connection, task_id: i64, template_id: i64) -> 
         )
         .unwrap_or(0);
     if bound == 0 {
-        return Err(err(403, "template is not bound to this task"));
+        return Err(DomainError::Forbidden("template is not bound to this task".into()));
     }
     Ok(())
 }
 
-pub fn list(state: &AppState) -> Resp {
-    let rows = state.db.with_conn(|conn| {
+pub fn list(db: &Db) -> Vec<Value> {
+    db.with_conn(|conn| {
         let mut stmt = conn
             .prepare(
                 "SELECT h.id, h.name, h.enabled, h.token_prefix, h.task_id, tk.name,
@@ -93,158 +98,159 @@ pub fn list(state: &AppState) -> Resp {
         .unwrap()
         .flatten()
         .collect::<Vec<Value>>()
-    });
-    (200, json!({"heartbeats": rows}), None)
+    })
 }
 
-pub fn create(state: &AppState, ctx: &ReqCtx) -> Resp {
-    let name = ctx.body["name"].as_str().unwrap_or_default().trim().to_string();
+/// 在既有事务内校验并创建失联告警（供单资源 API 与配置快照原子导入共用）
+pub fn create_in_tx(
+    tx: &Transaction<'_>,
+    input: HeartbeatCreate<'_>,
+) -> Result<(i64, auth::IssuedToken), DomainError> {
+    let name = input.name.trim();
     if name.is_empty() {
-        return err(400, "name required");
+        return Err(DomainError::BadRequest("name required".into()));
     }
-    let task_id = ctx.body["task_id"].as_i64().unwrap_or(0);
-    let template_id = ctx.body["template_id"].as_i64().unwrap_or(0);
-    let interval_secs = ctx.body["interval_secs"].as_i64().unwrap_or(0);
-    if !(1..=MAX_INTERVAL_SECS).contains(&interval_secs) {
-        return err(400, &format!("interval_secs must be 1..={MAX_INTERVAL_SECS}"));
+    if !(1..=MAX_INTERVAL_SECS).contains(&input.interval_secs) {
+        return Err(DomainError::BadRequest(format!(
+            "interval_secs must be 1..={MAX_INTERVAL_SECS}"
+        )));
     }
-    let grace_secs = ctx.body["grace_secs"].as_i64().unwrap_or(60);
-    if !(0..=MAX_GRACE_SECS).contains(&grace_secs) {
-        return err(400, &format!("grace_secs must be 0..={MAX_GRACE_SECS}"));
+    if !(0..=MAX_GRACE_SECS).contains(&input.grace_secs) {
+        return Err(DomainError::BadRequest(format!(
+            "grace_secs must be 0..={MAX_GRACE_SECS}"
+        )));
     }
-    let enabled = ctx.body["enabled"].as_bool().unwrap_or(true);
-    let (token, hash, prefix) = issue_token();
+    ensure_bound(tx, input.task_id, input.template_id)?;
+    let issued = auth::issue_token();
+    match tx.execute(
+        "INSERT INTO heartbeats (user_id, name, enabled, token_hash, token_prefix,
+                                 task_id, template_id, interval_secs, grace_secs)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            name,
+            input.enabled as i64,
+            issued.hash,
+            issued.prefix,
+            input.task_id,
+            input.template_id,
+            input.interval_secs,
+            input.grace_secs
+        ],
+    ) {
+        Ok(_) => Ok((tx.last_insert_rowid(), issued)),
+        Err(e) if db::is_constraint_err(&e) => {
+            Err(DomainError::Conflict("heartbeat name already exists".into()))
+        }
+        Err(e) => panic!("insert heartbeat: {e}"),
+    }
+}
 
-    let res = state.db.with_tx(|tx| {
-        ensure_bound(tx, task_id, template_id)?;
+pub fn create(
+    db: &Db,
+    input: HeartbeatCreate<'_>,
+) -> Result<(i64, auth::IssuedToken), DomainError> {
+    db.with_tx(|tx| create_in_tx(tx, input))
+}
+
+pub fn update_in_tx(
+    tx: &Transaction<'_>,
+    id: i64,
+    patch: HeartbeatUpdate<'_>,
+) -> Result<(), DomainError> {
+    let current: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT task_id, template_id FROM heartbeats WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let Some((cur_task, cur_tpl)) = current else {
+        return Err(DomainError::NotFound("heartbeat not found".into()));
+    };
+    let next_task = patch.task_id.unwrap_or(cur_task);
+    let next_tpl = patch.template_id.unwrap_or(cur_tpl);
+    if next_task != cur_task || next_tpl != cur_tpl {
+        ensure_bound(tx, next_task, next_tpl)?;
+        tx.execute(
+            "UPDATE heartbeats SET task_id = ?1, template_id = ?2, updated_at = datetime('now') WHERE id = ?3",
+            params![next_task, next_tpl, id],
+        )
+        .expect("update heartbeat binding");
+    }
+    if let Some(name_raw) = patch.name {
+        let name = name_raw.trim();
+        if name.is_empty() {
+            return Err(DomainError::BadRequest("name required".into()));
+        }
         match tx.execute(
-            "INSERT INTO heartbeats (user_id, name, enabled, token_hash, token_prefix,
-                                     task_id, template_id, interval_secs, grace_secs)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                name,
-                enabled as i64,
-                hash,
-                prefix,
-                task_id,
-                template_id,
-                interval_secs,
-                grace_secs
-            ],
+            "UPDATE heartbeats SET name = ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![name, id],
         ) {
-            Ok(_) => Ok(tx.last_insert_rowid()),
-            Err(e) if is_constraint_err(&e) => Err(err(409, "heartbeat name already exists")),
-            Err(e) => panic!("insert heartbeat: {e}"),
+            Ok(_) => {}
+            Err(e) if db::is_constraint_err(&e) => {
+                return Err(DomainError::Conflict("heartbeat name already exists".into()));
+            }
+            Err(e) => panic!("update heartbeat name: {e}"),
         }
-    });
-    match res {
-        Ok(id) => (
-            200,
-            json!({"ok": true, "id": id, "token": token, "note": "token 只显示这一次，请保存"}),
-            None,
-        ),
-        Err(resp) => resp,
     }
+    if let Some(interval_secs) = patch.interval_secs {
+        if !(1..=MAX_INTERVAL_SECS).contains(&interval_secs) {
+            return Err(DomainError::BadRequest(format!(
+                "interval_secs must be 1..={MAX_INTERVAL_SECS}"
+            )));
+        }
+        tx.execute(
+            "UPDATE heartbeats SET interval_secs = ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![interval_secs, id],
+        )
+        .expect("update heartbeat interval");
+    }
+    if let Some(grace_secs) = patch.grace_secs {
+        if !(0..=MAX_GRACE_SECS).contains(&grace_secs) {
+            return Err(DomainError::BadRequest(format!(
+                "grace_secs must be 0..={MAX_GRACE_SECS}"
+            )));
+        }
+        tx.execute(
+            "UPDATE heartbeats SET grace_secs = ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![grace_secs, id],
+        )
+        .expect("update heartbeat grace");
+    }
+    if let Some(enabled) = patch.enabled {
+        tx.execute(
+            "UPDATE heartbeats SET enabled = ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![enabled as i64, id],
+        )
+        .expect("update heartbeat enabled");
+    }
+    Ok(())
 }
 
-pub fn update(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
-    let res = state.db.with_tx(|tx| {
-        let current: Option<(i64, i64)> = tx
-            .query_row(
-                "SELECT task_id, template_id FROM heartbeats WHERE id = ?1",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .ok();
-        let Some((cur_task, cur_tpl)) = current else {
-            return Err(err(404, "heartbeat not found"));
-        };
-        let next_task = ctx.body["task_id"].as_i64().unwrap_or(cur_task);
-        let next_tpl = ctx.body["template_id"].as_i64().unwrap_or(cur_tpl);
-        if next_task != cur_task || next_tpl != cur_tpl {
-            ensure_bound(tx, next_task, next_tpl)?;
-            tx.execute(
-                "UPDATE heartbeats SET task_id = ?1, template_id = ?2, updated_at = datetime('now') WHERE id = ?3",
-                params![next_task, next_tpl, id],
-            )
-            .expect("update heartbeat binding");
-        }
-        if let Some(name_raw) = ctx.body["name"].as_str() {
-            let name = name_raw.trim();
-            if name.is_empty() {
-                return Err(err(400, "name required"));
-            }
-            match tx.execute(
-                "UPDATE heartbeats SET name = ?1, updated_at = datetime('now') WHERE id = ?2",
-                params![name, id],
-            ) {
-                Ok(_) => {}
-                Err(e) if is_constraint_err(&e) => {
-                    return Err(err(409, "heartbeat name already exists"));
-                }
-                Err(e) => panic!("update heartbeat name: {e}"),
-            }
-        }
-        if let Some(interval_val) = ctx.body.get("interval_secs") {
-            let interval_secs = interval_val.as_i64().unwrap_or(0);
-            if !(1..=MAX_INTERVAL_SECS).contains(&interval_secs) {
-                return Err(err(400, &format!("interval_secs must be 1..={MAX_INTERVAL_SECS}")));
-            }
-            tx.execute(
-                "UPDATE heartbeats SET interval_secs = ?1, updated_at = datetime('now') WHERE id = ?2",
-                params![interval_secs, id],
-            )
-            .expect("update heartbeat interval");
-        }
-        if let Some(grace_val) = ctx.body.get("grace_secs") {
-            let Some(grace_secs) = grace_val.as_i64() else {
-                return Err(err(400, &format!("grace_secs must be 0..={MAX_GRACE_SECS}")));
-            };
-            if !(0..=MAX_GRACE_SECS).contains(&grace_secs) {
-                return Err(err(400, &format!("grace_secs must be 0..={MAX_GRACE_SECS}")));
-            }
-            tx.execute(
-                "UPDATE heartbeats SET grace_secs = ?1, updated_at = datetime('now') WHERE id = ?2",
-                params![grace_secs, id],
-            )
-            .expect("update heartbeat grace");
-        }
-        if let Some(enabled) = ctx.body["enabled"].as_bool() {
-            tx.execute(
-                "UPDATE heartbeats SET enabled = ?1, updated_at = datetime('now') WHERE id = ?2",
-                params![enabled as i64, id],
-            )
-            .expect("update heartbeat enabled");
-        }
-        Ok(())
-    });
-    match res {
-        Ok(()) => (200, json!({"ok": true}), None),
-        Err(resp) => resp,
-    }
+pub fn update(db: &Db, id: i64, patch: HeartbeatUpdate<'_>) -> Result<(), DomainError> {
+    db.with_tx(|tx| update_in_tx(tx, id, patch))
 }
 
-pub fn delete(state: &AppState, id: i64) -> Resp {
-    state.db.with_conn(|conn| {
+pub fn delete(db: &Db, id: i64) {
+    db.with_conn(|conn| {
         conn.execute("DELETE FROM heartbeats WHERE id = ?1", params![id])
             .expect("delete heartbeat");
     });
-    (200, json!({"ok": true}), None)
 }
 
-pub fn regenerate_token(state: &AppState, id: i64) -> Resp {
-    let (token, hash, prefix) = issue_token();
-    let updated = state.db.with_conn(|conn| {
+pub fn regenerate_token(db: &Db, id: i64) -> Result<auth::IssuedToken, DomainError> {
+    let issued = auth::issue_token();
+    let updated = db.with_conn(|conn| {
         conn.execute(
             "UPDATE heartbeats SET token_hash = ?1, token_prefix = ?2, updated_at = datetime('now') WHERE id = ?3",
-            params![hash, prefix, id],
+            params![issued.hash, issued.prefix, id],
         )
         .expect("regenerate heartbeat token")
     });
     if updated == 0 {
-        return err(404, "heartbeat not found");
+        return Err(DomainError::NotFound("heartbeat not found".into()));
     }
-    (200, json!({"ok": true, "token": token, "note": "旧 token 已失效"}), None)
+    Ok(issued)
 }
 
 /// 公开上报端点：GET/POST /hb/<token>（仅接受有效且启用的心跳令牌）
@@ -294,7 +300,8 @@ pub fn ping(state: &Arc<AppState>, ctx: &ReqCtx) -> Resp {
                 "heartbeat": name,
                 "status": "recovered",
                 "event": "heartbeat_recovered",
-                "last_ping_at": now_str,
+                "last_ping_at": now_str.clone(),
+                "at": now_str,
             }),
             None,
         );
@@ -341,6 +348,7 @@ pub fn scan_overdue(state: &Arc<AppState>) -> usize {
             continue;
         }
         alerted += 1;
+        let now_str = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let _ = push::trigger_internal_push(
             state,
             task_id,
@@ -350,6 +358,7 @@ pub fn scan_overdue(state: &Arc<AppState>) -> usize {
                 "status": "down",
                 "event": "heartbeat_down",
                 "last_ping_at": last_ping_at.unwrap_or_default(),
+                "at": now_str,
             }),
             None,
         );
@@ -383,7 +392,7 @@ mod tests {
         let (tpl_ok, tpl_unbound, cid) = state.db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO templates (user_id, name, title_tpl, body_tpl, variables_json)
-                 VALUES (1, 'hb-tpl', '{{heartbeat}}', '{{status}}', '[]')",
+                 VALUES (1, 'hb-tpl', '{{heartbeat}}', '{{status}}|{{ at }}', '[]')",
                 [],
             )
             .unwrap();
@@ -438,28 +447,37 @@ mod tests {
     fn heartbeat_crud_rejects_unbound_and_hides_token_in_list() {
         let (_tmp, state, _sender, task_id, tpl_ok, tpl_unbound) = setup();
         // 未绑定模板被拒
-        let (code, _, _) = create(
-            &state,
-            &mk_req(
-                "/api/heartbeats",
-                json!({"name": "bad", "task_id": task_id, "template_id": tpl_unbound, "interval_secs": 60}),
-            ),
-        );
-        assert_eq!(code, 403);
+        let err = create(
+            &state.db,
+            HeartbeatCreate {
+                name: "bad",
+                enabled: true,
+                task_id,
+                template_id: tpl_unbound,
+                interval_secs: 60,
+                grace_secs: 60,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, DomainError::Forbidden(_)));
 
         // 正常创建返回一次性 token，列表仅含 prefix
-        let (code, body, _) = create(
-            &state,
-            &mk_req(
-                "/api/heartbeats",
-                json!({"name": "backup", "task_id": task_id, "template_id": tpl_ok, "interval_secs": 60, "grace_secs": 10}),
-            ),
-        );
-        assert_eq!(code, 200);
-        let tok = body["token"].as_str().unwrap().to_string();
+        let (_id, issued) = create(
+            &state.db,
+            HeartbeatCreate {
+                name: "backup",
+                enabled: true,
+                task_id,
+                template_id: tpl_ok,
+                interval_secs: 60,
+                grace_secs: 10,
+            },
+        )
+        .unwrap();
+        let tok = issued.plaintext;
         assert!(tok.starts_with("hb"));
 
-        let (_, listed, _) = list(&state);
+        let listed = json!({"heartbeats": list(&state.db)});
         assert!(!listed.to_string().contains(&tok));
         assert!(listed["heartbeats"][0]["token_prefix"].is_string());
 
@@ -468,16 +486,21 @@ mod tests {
     }
 
     #[test]
-    fn heartbeat_overdue_alerts_once_and_ping_recovers() {
+    fn heartbeat_overdue_alerts_once_and_ping_recovers_with_at_timestamp() {
         let (_tmp, state, sender, task_id, tpl_ok, _tpl_unbound) = setup();
-        let (_, body, _) = create(
-            &state,
-            &mk_req(
-                "/api/heartbeats",
-                json!({"name": "cron-nightly", "task_id": task_id, "template_id": tpl_ok, "interval_secs": 30, "grace_secs": 10}),
-            ),
-        );
-        let tok = body["token"].as_str().unwrap().to_string();
+        let (_id, issued) = create(
+            &state.db,
+            HeartbeatCreate {
+                name: "cron-nightly",
+                enabled: true,
+                task_id,
+                template_id: tpl_ok,
+                interval_secs: 30,
+                grace_secs: 10,
+            },
+        )
+        .unwrap();
+        let tok = issued.plaintext;
 
         // 首次正常上报 → up
         let (code, pbody, _) = ping(&state, &mk_req(&format!("/hb/{tok}"), Value::Null));
@@ -513,6 +536,12 @@ mod tests {
                 .flatten()
                 .collect()
         });
-        assert_eq!(bodies, vec!["down", "recovered"]);
+        assert_eq!(bodies.len(), 2);
+        let (st1, at1) = bodies[0].split_once('|').unwrap();
+        let (st2, at2) = bodies[1].split_once('|').unwrap();
+        assert_eq!(st1, "down");
+        assert_eq!(st2, "recovered");
+        assert!(chrono::NaiveDateTime::parse_from_str(at1, "%Y-%m-%d %H:%M:%S").is_ok());
+        assert!(chrono::NaiveDateTime::parse_from_str(at2, "%Y-%m-%d %H:%M:%S").is_ok());
     }
 }

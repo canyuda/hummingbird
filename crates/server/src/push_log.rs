@@ -166,16 +166,12 @@ impl BatchRecorder {
     }
 }
 
-/// 异步重试终态出队 + 写入独立批次日志（单事务内完成，batch_id 回填为自身 id；提案 D9）
-pub fn finalize_retry_log(db: &Db, queue_row_id: i64, entry: LogEntry<'_>) {
-    let _: Result<(), ()> = db.with_tx(|tx| {
-        tx.execute("DELETE FROM retry_queue WHERE id = ?1", params![queue_row_id])
-            .expect("dequeue retry");
-        let id = insert_log_row(tx, None, &entry);
-        tx.execute("UPDATE push_logs SET batch_id = ?1 WHERE id = ?1", params![id])
-            .expect("backfill batch_id");
-        Ok(())
-    });
+/// 在既有事务内写入一条独立批次终态日志（batch_id 回填为自身 id；供队列出队与日志原子收口复用）
+pub fn record_standalone_in_tx(tx: &rusqlite::Transaction<'_>, entry: &LogEntry<'_>) -> i64 {
+    let id = insert_log_row(tx, None, entry);
+    tx.execute("UPDATE push_logs SET batch_id = ?1 WHERE id = ?1", params![id])
+        .expect("backfill batch_id");
+    id
 }
 
 /// 日志懒清理：距上次清理超过 24h 才执行一次（无常驻后台线程，设计 §3）
@@ -341,8 +337,7 @@ pub fn overview(db: &Db) -> Value {
         let channels: i64 =
             conn.query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0)).unwrap();
         let tasks: i64 = conn.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0)).unwrap();
-        let pending_retries: i64 =
-            conn.query_row("SELECT COUNT(*) FROM retry_queue", [], |r| r.get(0)).unwrap();
+        let pending_retries = crate::queue::depth_in_conn(conn).total();
         let (heartbeats_total, heartbeats_down): (i64, i64) = conn
             .query_row(
                 "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status='down' THEN 1 ELSE 0 END), 0)

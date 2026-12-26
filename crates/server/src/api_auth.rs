@@ -215,24 +215,60 @@ pub fn change_password(state: &AppState, session: &Session, ctx: &ReqCtx) -> Res
     }
 
     let hash = auth::hash_password(new);
-    state.db.with_conn(|conn| {
-        conn.execute(
+    let current_hash = auth::sha256_hex(ctx.session_token.as_deref().unwrap_or(""));
+    let _: Result<(), ()> = state.db.with_tx(|tx| {
+        tx.execute(
             "UPDATE users SET password_hash = ?1, must_change_password = 0 WHERE id = ?2",
             params![hash, session.user_id],
         )
         .expect("update password");
-        // 改密后吊销除当前外的所有会话。
-        conn.execute(
+        // 改密后吊销除当前外的所有会话（与密码更新在同一事务内原子提交）。
+        tx.execute(
             "DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2",
-            params![session.user_id, auth::sha256_hex(ctx.session_token.as_deref().unwrap_or(""))],
+            params![session.user_id, current_hash],
         )
         .expect("purge sessions");
+        Ok(())
     });
     log::info!("password changed for {}", session.username);
     (200, json!({"ok": true}), None)
 }
 
 pub type Resp = (u16, serde_json::Value, Option<Header>);
+
+/// 统一领域错误类型（解耦领域写原语与 HTTP Resp/ReqCtx）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DomainError {
+    BadRequest(String),
+    Forbidden(String),
+    NotFound(String),
+    Conflict(String),
+}
+
+impl DomainError {
+    pub fn message(&self) -> &str {
+        match self {
+            DomainError::BadRequest(m)
+            | DomainError::Forbidden(m)
+            | DomainError::NotFound(m)
+            | DomainError::Conflict(m) => m,
+        }
+    }
+
+    pub fn into_resp(self) -> Resp {
+        match self {
+            DomainError::BadRequest(msg) => err(400, &msg),
+            DomainError::Forbidden(msg) => err(403, &msg),
+            DomainError::NotFound(msg) => err(404, &msg),
+            DomainError::Conflict(msg) => err(409, &msg),
+        }
+    }
+
+    /// 配置快照原子导入时，任一单项校验或引用错误统一映射为 400 并触发整批回滚
+    pub fn into_import_resp(self, prefix: &str) -> Resp {
+        err(400, &format!("{prefix}: {}", self.message()))
+    }
+}
 
 pub fn into_response(resp: Resp) -> Response<std::io::Cursor<Vec<u8>>> {
     let (status, body, header) = resp;
@@ -331,5 +367,57 @@ mod tests {
         assert_eq!(ob["revoked"], 2);
         assert!(current_session(&state, &Some("tok-c".into())).is_none());
         assert!(current_session(&state, &Some("tok-a".into())).is_some());
+    }
+
+    #[test]
+    fn change_password_updates_user_and_revokes_other_sessions_atomically() {
+        let tmp = TempDb::new("api-auth-chpw");
+        let db_path = tmp.db.with_conn(|c| c.path().unwrap_or("").to_string());
+        let state = AppState::new(
+            crate::db::init(&db_path),
+            crate::config::Config {
+                db_path,
+                bind_addr: String::new(),
+                ..Default::default()
+            },
+            Arc::new(FakeChannelSender::with_script(vec![])),
+        );
+        let old_hash = auth::hash_password("OldPass123!");
+        state.db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE users SET password_hash = ?1, must_change_password = 1 WHERE id = 1",
+                params![old_hash],
+            )
+            .unwrap();
+            for tok in ["cur-tok", "other-tok-1", "other-tok-2"] {
+                conn.execute(
+                    "INSERT INTO sessions (token_hash, user_id, expires_at, ip, user_agent)
+                     VALUES (?1, 1, datetime('now', '+7 days'), '1.1.1.1', 'UA')",
+                    params![auth::sha256_hex(tok)],
+                )
+                .unwrap();
+            }
+        });
+        let sess = current_session(&state, &Some("cur-tok".into())).unwrap();
+        assert!(sess.must_change_password);
+        let mut ctx = mk_ctx(Some("cur-tok"), "1.1.1.1", "UA");
+        ctx.method = "PUT".into();
+        ctx.path = "/api/auth/password".into();
+        ctx.body_state = crate::http::BodyState::Json;
+        ctx.body = json!({"old_password": "OldPass123!", "new_password": "NewPass456!"});
+
+        let (code, _, _) = change_password(&state, &sess, &ctx);
+        assert_eq!(code, 200);
+        // 当前会话保留且 must_change_password 清零；他端会话全部吊销
+        let cur_after = current_session(&state, &Some("cur-tok".into())).unwrap();
+        assert!(!cur_after.must_change_password);
+        assert!(current_session(&state, &Some("other-tok-1".into())).is_none());
+        assert!(current_session(&state, &Some("other-tok-2".into())).is_none());
+        // 新密码生效、旧密码失效
+        let stored: String = state
+            .db
+            .with_conn(|c| c.query_row("SELECT password_hash FROM users WHERE id = 1", [], |r| r.get(0)).unwrap());
+        assert!(auth::verify_password("NewPass456!", &stored));
+        assert!(!auth::verify_password("OldPass123!", &stored));
     }
 }

@@ -1,15 +1,19 @@
 // 管理 API：渠道 / 模板 / 任务（含绑定与 token）/ 队列 / 设置 / 热备份 / 推送日志（设计 §5）。
 // 全部走 session + CSRF 头守卫，由 lib.rs::dispatch 统一路由后进入这里。
 
-use crate::api_auth::{err, Resp};
+use crate::api_auth::{err, DomainError, Resp};
 use crate::channels::{self, MessageFormat, OutMessage};
+use crate::db;
 use crate::delivery;
+use crate::heartbeat::{self, HeartbeatCreate, HeartbeatUpdate};
 use crate::http::{ctype, ReqCtx};
+use crate::noise::{self, MaintenanceMode, MaintenanceWindow, TaskPolicy};
 use crate::push_log::{self, LogEntry};
+use crate::retry::RetryPolicy;
 use crate::task::{self, TaskUpdate};
 use crate::tmpl;
 use crate::AppState;
-use rusqlite::params;
+use rusqlite::{params, Transaction};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,73 +54,99 @@ pub fn channels_list(state: &AppState) -> Resp {
     (200, json!({"channels": rows}), None)
 }
 
-pub fn channels_create(state: &AppState, ctx: &ReqCtx) -> Resp {
-    let ctype = ctx.body["type"].as_str().unwrap_or_default().to_string();
-    if !channels::CHANNEL_TYPES.contains(&ctype.as_str()) {
-        return err(400, "invalid channel type");
+fn channel_create_in_tx(
+    tx: &Transaction<'_>,
+    ctype: &str,
+    raw_name: &str,
+    config_opt: Option<&Value>,
+    enabled: bool,
+) -> Result<i64, DomainError> {
+    if !channels::CHANNEL_TYPES.contains(&ctype) {
+        return Err(DomainError::BadRequest(format!("invalid channel type: {ctype}")));
     }
-    let name = ctx.body["name"].as_str().unwrap_or_default().to_string();
+    let name = raw_name.trim();
     if name.is_empty() {
-        return err(400, "name required");
+        return Err(DomainError::BadRequest("name required".into()));
     }
-    let config = ctx.body.get("config").cloned().unwrap_or(json!({}));
-    let enabled = ctx.body["enabled"].as_bool().unwrap_or(true);
-    let id = state.db.with_conn(|conn| {
-        conn.execute(
-            "INSERT INTO channels (user_id, type, name, config_json, enabled) VALUES (1, ?1, ?2, ?3, ?4)",
-            params![ctype, name, config.to_string(), enabled as i64],
+    let config = match config_opt {
+        Some(v) if v.is_object() => v.clone(),
+        None => json!({}),
+        Some(_) => return Err(DomainError::BadRequest("channel config must be an object".into())),
+    };
+    tx.execute(
+        "INSERT INTO channels (user_id, type, name, config_json, enabled) VALUES (1, ?1, ?2, ?3, ?4)",
+        params![ctype, name, config.to_string(), enabled as i64],
+    )
+    .expect("insert channel");
+    Ok(tx.last_insert_rowid())
+}
+
+fn channel_update_in_tx(
+    tx: &Transaction<'_>,
+    id: i64,
+    body: &Value,
+) -> Result<(), DomainError> {
+    let old_row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT type, config_json FROM channels WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .expect("insert channel");
-        conn.last_insert_rowid()
-    });
-    (200, json!({"id": id}), None)
+        .ok();
+    let Some((old_type, old_str)) = old_row else {
+        return Err(DomainError::NotFound("channel not found".into()));
+    };
+    if let Some(name_val) = body.get("name") {
+        let Some(name_raw) = name_val.as_str() else {
+            return Err(DomainError::BadRequest("name required".into()));
+        };
+        let name = name_raw.trim();
+        if name.is_empty() {
+            return Err(DomainError::BadRequest("name required".into()));
+        }
+        tx.execute("UPDATE channels SET name = ?1 WHERE id = ?2", params![name, id])
+            .expect("update channel name");
+    }
+    // 显式忽略请求体中的 type 字段，防止切换渠道类型造成配置语义错配
+    if let Some(config) = body.get("config") {
+        if !config.is_object() {
+            return Err(DomainError::BadRequest("channel config must be an object".into()));
+        }
+        let old_cfg = serde_json::from_str::<Value>(&old_str).unwrap_or(json!({}));
+        let merged = channels::restore_masked_config(&old_type, config, &old_cfg);
+        tx.execute(
+            "UPDATE channels SET config_json = ?1 WHERE id = ?2",
+            params![merged.to_string(), id],
+        )
+        .expect("update channel config");
+    }
+    if let Some(enabled) = body["enabled"].as_bool() {
+        tx.execute(
+            "UPDATE channels SET enabled = ?1 WHERE id = ?2",
+            params![enabled as i64, id],
+        )
+        .expect("update channel enabled");
+    }
+    Ok(())
+}
+
+pub fn channels_create(state: &AppState, ctx: &ReqCtx) -> Resp {
+    let ctype = ctx.body["type"].as_str().unwrap_or_default();
+    let raw_name = ctx.body["name"].as_str().unwrap_or_default();
+    let enabled = ctx.body["enabled"].as_bool().unwrap_or(true);
+    match state
+        .db
+        .with_tx(|tx| channel_create_in_tx(tx, ctype, raw_name, ctx.body.get("config"), enabled))
+    {
+        Ok(id) => (200, json!({"id": id}), None),
+        Err(e) => e.into_resp(),
+    }
 }
 
 pub fn channels_update(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
-    let res = state.db.with_tx(|tx| {
-        let old_row: Option<(String, String)> = tx
-            .query_row(
-                "SELECT type, config_json FROM channels WHERE id = ?1",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .ok();
-        let Some((old_type, old_str)) = old_row else {
-            return Err(err(404, "channel not found"));
-        };
-        if let Some(name_val) = ctx.body.get("name") {
-            let Some(name_raw) = name_val.as_str() else {
-                return Err(err(400, "name required"));
-            };
-            let name = name_raw.trim();
-            if name.is_empty() {
-                return Err(err(400, "name required"));
-            }
-            tx.execute("UPDATE channels SET name = ?1 WHERE id = ?2", params![name, id])
-                .expect("update channel name");
-        }
-        // 显式忽略请求体中的 type 字段，防止切换渠道类型造成配置语义错配
-        if let Some(config) = ctx.body.get("config") {
-            let old_cfg = serde_json::from_str::<Value>(&old_str).unwrap_or(json!({}));
-            let merged = channels::restore_masked_config(&old_type, config, &old_cfg);
-            tx.execute(
-                "UPDATE channels SET config_json = ?1 WHERE id = ?2",
-                params![merged.to_string(), id],
-            )
-            .expect("update channel config");
-        }
-        if let Some(enabled) = ctx.body["enabled"].as_bool() {
-            tx.execute(
-                "UPDATE channels SET enabled = ?1 WHERE id = ?2",
-                params![enabled as i64, id],
-            )
-            .expect("update channel enabled");
-        }
-        Ok(())
-    });
-    match res {
+    match state.db.with_tx(|tx| channel_update_in_tx(tx, id, &ctx.body)) {
         Ok(()) => (200, json!({"ok": true}), None),
-        Err(resp) => resp,
+        Err(e) => e.into_resp(),
     }
 }
 
@@ -209,111 +239,134 @@ pub fn templates_list(state: &AppState) -> Resp {
     (200, json!({"templates": rows}), None)
 }
 
-fn is_constraint_err(e: &rusqlite::Error) -> bool {
-    matches!(
-        e,
-        rusqlite::Error::SqliteFailure(err, _) if err.code == rusqlite::ErrorCode::ConstraintViolation
-    )
-}
-
-pub fn templates_create(state: &AppState, ctx: &ReqCtx) -> Resp {
-    let name = ctx.body["name"].as_str().unwrap_or_default().to_string();
+fn template_create_in_tx(
+    tx: &Transaction<'_>,
+    raw_name: &str,
+    format_opt: Option<&Value>,
+    title_tpl: &str,
+    body_tpl: &str,
+    variables: Option<&Value>,
+) -> Result<i64, DomainError> {
+    let name = raw_name.trim();
     if name.is_empty() {
-        return err(400, "name required");
+        return Err(DomainError::BadRequest("name required".into()));
     }
-    let title_tpl = ctx.body["title_tpl"].as_str().unwrap_or("").to_string();
-    let body_tpl = ctx.body["body_tpl"].as_str().unwrap_or("").to_string();
-    let format = match ctx.body.get("format").and_then(Value::as_str) {
-        Some(f) => match MessageFormat::from_input(f) {
-            Ok(fmt) => fmt,
-            Err(e) => return err(400, &e),
-        },
-        None => MessageFormat::Text,
-    };
-    if let Err(e) = tmpl::validate_syntax(&title_tpl, &body_tpl) {
-        return err(400, &e);
-    }
-    let variables = ctx.body.get("variables").cloned().unwrap_or(json!([]));
-    state.db.with_conn(|conn| {
-        match conn.execute(
-            "INSERT INTO templates (user_id, name, title_tpl, body_tpl, variables_json, format)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5)",
-            params![name, title_tpl, body_tpl, variables.to_string(), format.as_str()],
-        ) {
-            Ok(_) => (200, json!({"id": conn.last_insert_rowid()}), None),
-            Err(e) if is_constraint_err(&e) => err(409, "template name already exists"),
-            Err(e) => panic!("insert template: {e}"),
-        }
-    })
-}
-
-pub fn templates_update(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
-    let fmt_override = match ctx.body.get("format") {
-        Some(v) => match v
+    let format = match format_opt {
+        Some(v) => v
             .as_str()
             .ok_or_else(|| "format must be text or markdown".to_string())
             .and_then(MessageFormat::from_input)
-        {
-            Ok(f) => Some(f),
-            Err(e) => return err(400, &e),
-        },
+            .map_err(DomainError::BadRequest)?,
+        None => MessageFormat::Text,
+    };
+    tmpl::validate_syntax(title_tpl, body_tpl).map_err(DomainError::BadRequest)?;
+    let vars = variables.cloned().unwrap_or(json!([]));
+    match tx.execute(
+        "INSERT INTO templates (user_id, name, title_tpl, body_tpl, variables_json, format)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+        params![name, title_tpl, body_tpl, vars.to_string(), format.as_str()],
+    ) {
+        Ok(_) => Ok(tx.last_insert_rowid()),
+        Err(e) if db::is_constraint_err(&e) => {
+            Err(DomainError::Conflict("template name already exists".into()))
+        }
+        Err(e) => panic!("insert template: {e}"),
+    }
+}
+
+fn template_update_in_tx(
+    tx: &Transaction<'_>,
+    id: i64,
+    body: &Value,
+) -> Result<(), DomainError> {
+    let fmt_override = match body.get("format") {
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| "format must be text or markdown".to_string())
+                .and_then(MessageFormat::from_input)
+                .map_err(DomainError::BadRequest)?,
+        ),
         None => None,
     };
-
-    let res = state.db.with_tx(|tx| {
-        let current: Option<(String, String)> = tx
-            .query_row(
-                "SELECT title_tpl, body_tpl FROM templates WHERE id = ?1",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .ok();
-        let Some((cur_title, cur_body)) = current else {
-            return Err(err(404, "template not found"));
+    let current: Option<(String, String)> = tx
+        .query_row(
+            "SELECT title_tpl, body_tpl FROM templates WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let Some((cur_title, cur_body)) = current else {
+        return Err(DomainError::NotFound("template not found".into()));
+    };
+    let next_title = body["title_tpl"].as_str().unwrap_or(&cur_title);
+    let next_body = body["body_tpl"].as_str().unwrap_or(&cur_body);
+    if body.get("title_tpl").is_some() || body.get("body_tpl").is_some() {
+        tmpl::validate_syntax(next_title, next_body).map_err(DomainError::BadRequest)?;
+    }
+    if let Some(name_val) = body.get("name") {
+        let Some(raw) = name_val.as_str() else {
+            return Err(DomainError::BadRequest("name required".into()));
         };
-        let next_title = ctx.body["title_tpl"].as_str().unwrap_or(&cur_title);
-        let next_body = ctx.body["body_tpl"].as_str().unwrap_or(&cur_body);
-        if ctx.body.get("title_tpl").is_some() || ctx.body.get("body_tpl").is_some() {
-            if let Err(e) = tmpl::validate_syntax(next_title, next_body) {
-                return Err(err(400, &e));
+        let name = raw.trim();
+        if name.is_empty() {
+            return Err(DomainError::BadRequest("name required".into()));
+        }
+        match tx.execute("UPDATE templates SET name = ?1 WHERE id = ?2", params![name, id]) {
+            Ok(_) => {}
+            Err(e) if db::is_constraint_err(&e) => {
+                return Err(DomainError::Conflict("template name already exists".into()));
             }
+            Err(e) => panic!("update template name: {e}"),
         }
-        if let Some(v) = ctx.body["name"].as_str() {
-            match tx.execute("UPDATE templates SET name = ?1 WHERE id = ?2", params![v, id]) {
-                Ok(_) => {}
-                Err(e) if is_constraint_err(&e) => {
-                    return Err(err(409, "template name already exists"));
-                }
-                Err(e) => panic!("update template name: {e}"),
-            }
-        }
-        if let Some(v) = ctx.body["title_tpl"].as_str() {
-            tx.execute("UPDATE templates SET title_tpl = ?1 WHERE id = ?2", params![v, id])
-                .expect("update template title_tpl");
-        }
-        if let Some(v) = ctx.body["body_tpl"].as_str() {
-            tx.execute("UPDATE templates SET body_tpl = ?1 WHERE id = ?2", params![v, id])
-                .expect("update template body_tpl");
-        }
-        if let Some(v) = ctx.body.get("variables") {
-            tx.execute(
-                "UPDATE templates SET variables_json = ?1 WHERE id = ?2",
-                params![v.to_string(), id],
-            )
-            .expect("update template variables");
-        }
-        if let Some(fmt) = fmt_override {
-            tx.execute(
-                "UPDATE templates SET format = ?1 WHERE id = ?2",
-                params![fmt.as_str(), id],
-            )
-            .expect("update template format");
-        }
-        Ok(())
-    });
-    match res {
+    }
+    if let Some(v) = body["title_tpl"].as_str() {
+        tx.execute("UPDATE templates SET title_tpl = ?1 WHERE id = ?2", params![v, id])
+            .expect("update template title_tpl");
+    }
+    if let Some(v) = body["body_tpl"].as_str() {
+        tx.execute("UPDATE templates SET body_tpl = ?1 WHERE id = ?2", params![v, id])
+            .expect("update template body_tpl");
+    }
+    if let Some(v) = body.get("variables") {
+        tx.execute(
+            "UPDATE templates SET variables_json = ?1 WHERE id = ?2",
+            params![v.to_string(), id],
+        )
+        .expect("update template variables");
+    }
+    if let Some(fmt) = fmt_override {
+        tx.execute(
+            "UPDATE templates SET format = ?1 WHERE id = ?2",
+            params![fmt.as_str(), id],
+        )
+        .expect("update template format");
+    }
+    Ok(())
+}
+
+pub fn templates_create(state: &AppState, ctx: &ReqCtx) -> Resp {
+    let raw_name = ctx.body["name"].as_str().unwrap_or_default();
+    let title_tpl = ctx.body["title_tpl"].as_str().unwrap_or("");
+    let body_tpl = ctx.body["body_tpl"].as_str().unwrap_or("");
+    match state.db.with_tx(|tx| {
+        template_create_in_tx(
+            tx,
+            raw_name,
+            ctx.body.get("format"),
+            title_tpl,
+            body_tpl,
+            ctx.body.get("variables"),
+        )
+    }) {
+        Ok(id) => (200, json!({"id": id}), None),
+        Err(e) => e.into_resp(),
+    }
+}
+
+pub fn templates_update(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
+    match state.db.with_tx(|tx| template_update_in_tx(tx, id, &ctx.body)) {
         Ok(()) => (200, json!({"ok": true}), None),
-        Err(resp) => resp,
+        Err(e) => e.into_resp(),
     }
 }
 
@@ -505,15 +558,82 @@ pub fn tasks_test(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
 }
 
 // ---------------------------------------------------------------------------
+// 失联告警管理薄 HTTP 适配（领域原语见 heartbeat.rs）
+// ---------------------------------------------------------------------------
+
+pub fn heartbeats_list(state: &AppState) -> Resp {
+    (200, json!({"heartbeats": heartbeat::list(&state.db)}), None)
+}
+
+pub fn heartbeats_create(state: &AppState, ctx: &ReqCtx) -> Resp {
+    let grace_secs = match ctx.body.get("grace_secs") {
+        None => 60,
+        Some(v) => v.as_i64().unwrap_or(-1),
+    };
+    let input = HeartbeatCreate {
+        name: ctx.body["name"].as_str().unwrap_or_default(),
+        enabled: ctx.body["enabled"].as_bool().unwrap_or(true),
+        task_id: ctx.body["task_id"].as_i64().unwrap_or(0),
+        template_id: ctx.body["template_id"].as_i64().unwrap_or(0),
+        interval_secs: ctx.body["interval_secs"].as_i64().unwrap_or(0),
+        grace_secs,
+    };
+    match heartbeat::create(&state.db, input) {
+        Ok((id, issued)) => (
+            200,
+            json!({
+                "ok": true,
+                "id": id,
+                "token": issued.plaintext,
+                "note": "token 只显示这一次，请保存",
+            }),
+            None,
+        ),
+        Err(e) => e.into_resp(),
+    }
+}
+
+pub fn heartbeats_update(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
+    let patch = HeartbeatUpdate {
+        name: ctx.body.get("name").map(|v| v.as_str().unwrap_or("")),
+        enabled: ctx.body["enabled"].as_bool(),
+        task_id: ctx.body["task_id"].as_i64(),
+        template_id: ctx.body["template_id"].as_i64(),
+        interval_secs: ctx.body.get("interval_secs").map(|v| v.as_i64().unwrap_or(0)),
+        grace_secs: ctx.body.get("grace_secs").map(|v| v.as_i64().unwrap_or(-1)),
+    };
+    match heartbeat::update(&state.db, id, patch) {
+        Ok(()) => (200, json!({"ok": true}), None),
+        Err(e) => e.into_resp(),
+    }
+}
+
+pub fn heartbeats_delete(state: &AppState, id: i64) -> Resp {
+    heartbeat::delete(&state.db, id);
+    (200, json!({"ok": true}), None)
+}
+
+pub fn heartbeats_regenerate(state: &AppState, id: i64) -> Resp {
+    match heartbeat::regenerate_token(&state.db, id) {
+        Ok(issued) => (
+            200,
+            json!({"ok": true, "token": issued.plaintext, "note": "旧 token 已失效"}),
+            None,
+        ),
+        Err(e) => e.into_resp(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 队列管理（查看 / 取消 / 手动立即触发）
 // ---------------------------------------------------------------------------
 
 pub fn queue_list(state: &AppState) -> Resp {
-    (200, crate::push::list_queue(&state.db), None)
+    (200, crate::queue::list(&state.db), None)
 }
 
 pub fn queue_delete(state: &AppState, id: i64) -> Resp {
-    if crate::push::delete_queue_item(&state.db, id) {
+    if crate::queue::cancel(&state.db, id) {
         (200, json!({"ok": true}), None)
     } else {
         err(404, "queue item not found")
@@ -521,9 +641,9 @@ pub fn queue_delete(state: &AppState, id: i64) -> Resp {
 }
 
 pub fn queue_drain(state: &Arc<AppState>) -> Resp {
+    let processed = crate::queue::drain(state);
     state.scheduler.wake();
-    crate::push::trigger_drain(state);
-    (200, json!({"ok": true, "triggered": true}), None)
+    (200, json!({"ok": true, "triggered": true, "processed": processed}), None)
 }
 
 // ---------------------------------------------------------------------------
@@ -593,32 +713,6 @@ const SETTING_DEFAULTS: &[(&str, &str)] = &[
     ("maintenance_until", ""),
 ];
 
-fn validate_maintenance_mode(v: &Value) -> Result<String, String> {
-    let s = v.as_str().map(str::trim).unwrap_or("");
-    match s {
-        "off" | "drop" | "defer" => Ok(s.to_string()),
-        _ => Err("maintenance_mode must be off, drop or defer".into()),
-    }
-}
-
-fn normalize_maintenance_until(v: &Value) -> Result<String, String> {
-    let s = match v {
-        Value::Null => "",
-        Value::String(s) => s.trim(),
-        _ => return Err("maintenance_until must be empty or UTC datetime".into()),
-    };
-    if s.is_empty() {
-        return Ok(String::new());
-    }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-        return Ok(dt.format("%Y-%m-%d %H:%M:%S").to_string());
-    }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return Ok(dt.with_timezone(&chrono::Utc).format("%Y-%m-%d %H:%M:%S").to_string());
-    }
-    Err("maintenance_until must be 'YYYY-MM-DD HH:MM:SS' or RFC3339 UTC".into())
-}
-
 fn validate_retention_days(v: &Value) -> Result<String, String> {
     let parsed = match v {
         Value::Number(n) => n.as_i64(),
@@ -631,8 +725,48 @@ fn validate_retention_days(v: &Value) -> Result<String, String> {
     }
 }
 
+fn apply_settings_in_tx(
+    tx: &Transaction<'_>,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(usize, bool), DomainError> {
+    let mut count = 0usize;
+    let mut turned_off_maintenance = false;
+    for (k, v) in obj {
+        if !SETTING_DEFAULTS.iter().any(|(allowed, _)| allowed == k) {
+            return Err(DomainError::BadRequest(format!("unknown setting: {k}")));
+        }
+        let val = match k.as_str() {
+            "log_retention_days" => validate_retention_days(v).map_err(DomainError::BadRequest)?,
+            "maintenance_mode" => MaintenanceMode::from_input(v)
+                .map(|m| m.as_str().to_string())
+                .map_err(DomainError::BadRequest)?,
+            "maintenance_until" => {
+                noise::normalize_maintenance_until(v).map_err(DomainError::BadRequest)?
+            }
+            _ => match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            },
+        };
+        if k == "maintenance_mode" && val == "off" {
+            turned_off_maintenance = true;
+        }
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = ?2",
+            params![k, val],
+        )
+        .expect("upsert setting");
+        count += 1;
+    }
+    if turned_off_maintenance {
+        crate::queue::release_maintenance_deferred_in_tx(tx);
+    }
+    Ok((count, turned_off_maintenance))
+}
+
 pub fn settings_get(state: &AppState) -> Resp {
-    let out = state.db.with_conn(|conn| {
+    let (out, maintenance_active) = state.db.with_conn(|conn| {
         let mut map = serde_json::Map::new();
         for (k, default) in SETTING_DEFAULTS {
             let v: String = conn
@@ -640,58 +774,32 @@ pub fn settings_get(state: &AppState) -> Resp {
                 .unwrap_or_else(|_| (*default).to_string());
             map.insert((*k).to_string(), json!(v));
         }
-        map
+        let maint = MaintenanceWindow::from_stored(
+            map.get("maintenance_mode").and_then(Value::as_str).unwrap_or("off"),
+            map.get("maintenance_until").and_then(Value::as_str).unwrap_or(""),
+        );
+        let active = maint.is_active_at(chrono::Utc::now());
+        (map, active)
     });
-    (200, json!({"settings": Value::Object(out)}), None)
+    (
+        200,
+        json!({"settings": Value::Object(out), "maintenance_active": maintenance_active}),
+        None,
+    )
 }
 
 pub fn settings_put(state: &AppState, ctx: &ReqCtx) -> Resp {
     let Some(obj) = ctx.body.as_object() else {
         return err(400, "json object required");
     };
-    let mut turned_off_maintenance = false;
-    let res = state.db.with_tx(|tx| {
-        for (k, v) in obj {
-            if !SETTING_DEFAULTS.iter().any(|(allowed, _)| allowed == k) {
-                return Err(err(400, &format!("unknown setting: {k}")));
-            }
-            let val = match k.as_str() {
-                "log_retention_days" => validate_retention_days(v).map_err(|e| err(400, &e))?,
-                "maintenance_mode" => validate_maintenance_mode(v).map_err(|e| err(400, &e))?,
-                "maintenance_until" => normalize_maintenance_until(v).map_err(|e| err(400, &e))?,
-                _ => match v {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                },
-            };
-            if k == "maintenance_mode" && val == "off" {
-                turned_off_maintenance = true;
-            }
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = ?2",
-                params![k, val],
-            )
-            .expect("upsert setting");
-        }
-        if turned_off_maintenance {
-            tx.execute(
-                "UPDATE retry_queue SET next_retry_at = datetime('now')
-                 WHERE kind = 'deferred' AND last_error = ?1",
-                params![crate::push::MAINTENANCE_DEFERRED_ERR],
-            )
-            .expect("release maintenance deferred rows");
-        }
-        Ok(())
-    });
-    match res {
-        Ok(()) => {
+    match state.db.with_tx(|tx| apply_settings_in_tx(tx, obj)) {
+        Ok((_, turned_off_maintenance)) => {
             if turned_off_maintenance {
                 state.scheduler.wake();
             }
             (200, json!({"ok": true}), None)
         }
-        Err(resp) => resp,
+        Err(e) => e.into_resp(),
     }
 }
 
@@ -908,8 +1016,8 @@ pub fn settings_export(state: &AppState, ctx: &ReqCtx) -> Resp {
             tasks_out.push(json!({
                 "name": name,
                 "enabled": enabled,
-                "retry": serde_json::from_str::<Value>(&retry_raw).unwrap_or(json!({})),
-                "policy": serde_json::from_str::<Value>(&policy_raw).unwrap_or(json!({})),
+                "retry": RetryPolicy::from_stored(&retry_raw).to_json_value(),
+                "policy": TaskPolicy::from_stored(&policy_raw).to_json_value(),
                 "bindings": bindings,
             }));
         }
@@ -985,40 +1093,9 @@ pub fn settings_import(state: &AppState, ctx: &ReqCtx) -> Resp {
             let Some(obj) = settings_val.as_object() else {
                 return Err(err(400, "settings must be a json object"));
             };
-            for (k, v) in obj {
-                if !SETTING_DEFAULTS.iter().any(|(allowed, _)| allowed == k) {
-                    return Err(err(400, &format!("unknown setting: {k}")));
-                }
-                let val = match k.as_str() {
-                    "log_retention_days" => validate_retention_days(v).map_err(|e| err(400, &e))?,
-                    "maintenance_mode" => validate_maintenance_mode(v).map_err(|e| err(400, &e))?,
-                    "maintenance_until" => {
-                        normalize_maintenance_until(v).map_err(|e| err(400, &e))?
-                    }
-                    _ => match v {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    },
-                };
-                if k == "maintenance_mode" && val == "off" {
-                    turned_off_maintenance = true;
-                }
-                tx.execute(
-                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                     ON CONFLICT(key) DO UPDATE SET value = ?2",
-                    params![k, val],
-                )
-                .expect("import setting");
-                imp_settings += 1;
-            }
-            if turned_off_maintenance {
-                tx.execute(
-                    "UPDATE retry_queue SET next_retry_at = datetime('now')
-                     WHERE kind = 'deferred' AND last_error = ?1",
-                    params![crate::push::MAINTENANCE_DEFERRED_ERR],
-                )
-                .expect("release maintenance deferred rows");
-            }
+            let (count, turned_off) = apply_settings_in_tx(tx, obj).map_err(DomainError::into_resp)?;
+            imp_settings = count;
+            turned_off_maintenance = turned_off;
         }
 
         // 2) channels
@@ -1034,31 +1111,20 @@ pub fn settings_import(state: &AppState, ctx: &ReqCtx) -> Resp {
                 return Err(err(400, "channels must be an array"));
             };
             for item in arr {
-                let name = item["name"].as_str().unwrap_or("").trim();
+                let raw_name = item["name"].as_str().unwrap_or("");
+                let name = raw_name.trim();
                 if name.is_empty() {
                     return Err(err(400, "channel name required"));
                 }
-                let ctype = item["type"].as_str().unwrap_or("");
-                if !channels::CHANNEL_TYPES.contains(&ctype) {
-                    return Err(err(400, &format!("invalid channel type: {ctype}")));
-                }
-                let cfg = match item.get("config") {
-                    Some(v) if v.is_object() => v.clone(),
-                    None => json!({}),
-                    Some(_) => return Err(err(400, "channel config must be an object")),
-                };
-                let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                 if ch_map.contains_key(name) {
                     skip_channels += 1;
                     continue;
                 }
-                tx.execute(
-                    "INSERT INTO channels (user_id, type, name, config_json, enabled)
-                     VALUES (1, ?1, ?2, ?3, ?4)",
-                    params![ctype, name, cfg.to_string(), enabled as i64],
-                )
-                .expect("import channel");
-                ch_map.insert(name.to_string(), tx.last_insert_rowid());
+                let ctype = item["type"].as_str().unwrap_or("");
+                let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let id = channel_create_in_tx(tx, ctype, raw_name, item.get("config"), enabled)
+                    .map_err(|e| e.into_import_resp(&format!("channel '{name}'")))?;
+                ch_map.insert(name.to_string(), id);
                 imp_channels += 1;
             }
         }
@@ -1076,37 +1142,27 @@ pub fn settings_import(state: &AppState, ctx: &ReqCtx) -> Resp {
                 return Err(err(400, "templates must be an array"));
             };
             for item in arr {
-                let name = item["name"].as_str().unwrap_or("").trim();
+                let raw_name = item["name"].as_str().unwrap_or("");
+                let name = raw_name.trim();
                 if name.is_empty() {
                     return Err(err(400, "template name required"));
                 }
-                let format = match item.get("format").and_then(Value::as_str) {
-                    Some(f) => MessageFormat::from_input(f).map_err(|e| err(400, &e))?,
-                    None => MessageFormat::Text,
-                };
-                let title_tpl = item["title_tpl"].as_str().unwrap_or("");
-                let body_tpl = item["body_tpl"].as_str().unwrap_or("");
-                if let Err(e) = tmpl::validate_syntax(title_tpl, body_tpl) {
-                    return Err(err(400, &format!("template '{name}': {e}")));
-                }
-                let variables = item.get("variables").cloned().unwrap_or(json!([]));
                 if tpl_map.contains_key(name) {
                     skip_templates += 1;
                     continue;
                 }
-                tx.execute(
-                    "INSERT INTO templates (user_id, name, title_tpl, body_tpl, variables_json, format)
-                     VALUES (1, ?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        name,
-                        title_tpl,
-                        body_tpl,
-                        variables.to_string(),
-                        format.as_str()
-                    ],
+                let title_tpl = item["title_tpl"].as_str().unwrap_or("");
+                let body_tpl = item["body_tpl"].as_str().unwrap_or("");
+                let id = template_create_in_tx(
+                    tx,
+                    raw_name,
+                    item.get("format"),
+                    title_tpl,
+                    body_tpl,
+                    item.get("variables"),
                 )
-                .expect("import template");
-                tpl_map.insert(name.to_string(), tx.last_insert_rowid());
+                .map_err(|e| e.into_import_resp(&format!("template '{name}'")))?;
+                tpl_map.insert(name.to_string(), id);
                 imp_templates += 1;
             }
         }
@@ -1124,7 +1180,8 @@ pub fn settings_import(state: &AppState, ctx: &ReqCtx) -> Resp {
                 return Err(err(400, "tasks must be an array"));
             };
             for item in arr {
-                let name = item["name"].as_str().unwrap_or("").trim();
+                let raw_name = item["name"].as_str().unwrap_or("");
+                let name = raw_name.trim();
                 if name.is_empty() {
                     return Err(err(400, "task name required"));
                 }
@@ -1133,37 +1190,15 @@ pub fn settings_import(state: &AppState, ctx: &ReqCtx) -> Resp {
                     continue;
                 }
                 let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                let retry_json = match item.get("retry") {
-                    Some(v) => crate::retry::RetryPolicy::from_input(v)
-                        .map_err(|e| err(400, &format!("task '{name}': {e}")))?
-                        .to_json_string(),
-                    None => crate::retry::RetryPolicy::default().to_json_string(),
-                };
-                let policy_json = match item.get("policy") {
-                    Some(v) => crate::noise::TaskPolicy::from_input(v)
-                        .map_err(|e| err(400, &format!("task '{name}': {e}")))?
-                        .to_json_string(),
-                    None => crate::noise::TaskPolicy::default().to_json_string(),
-                };
                 let Some(bindings_arr) = item.get("bindings").and_then(Value::as_array) else {
                     return Err(err(400, &format!("task '{name}': bindings array required")));
                 };
-                let mut seen_tpls = std::collections::HashSet::new();
                 let mut resolved_bindings = Vec::with_capacity(bindings_arr.len());
                 for b in bindings_arr {
                     let tname = b["template_name"].as_str().unwrap_or("").trim();
                     let Some(&tpl_id) = tpl_map.get(tname) else {
-                        return Err(err(
-                            400,
-                            &format!("task '{name}': unknown template '{tname}'"),
-                        ));
+                        return Err(err(400, &format!("task '{name}': unknown template '{tname}'")));
                     };
-                    if !seen_tpls.insert(tpl_id) {
-                        return Err(err(
-                            400,
-                            &format!("task '{name}': duplicate template '{tname}'"),
-                        ));
-                    }
                     let resolve_cnames = |key: &str| -> Result<Vec<i64>, Resp> {
                         let Some(cnames) = b.get(key) else {
                             return Ok(vec![]);
@@ -1184,36 +1219,23 @@ pub fn settings_import(state: &AppState, ctx: &ReqCtx) -> Resp {
                         }
                         Ok(out)
                     };
-                    let cids = resolve_cnames("channel_names")?;
-                    let fb_cids = resolve_cnames("fallback_channel_names")?;
-                    resolved_bindings.push((tpl_id, cids, fb_cids));
+                    resolved_bindings.push(task::BindingInput {
+                        template_id: tpl_id,
+                        channel_ids: resolve_cnames("channel_names")?,
+                        fallback_channel_ids: resolve_cnames("fallback_channel_names")?,
+                    });
                 }
-
-                let token = crate::auth::gen_task_token();
-                let token_hash = crate::auth::sha256_hex(&token);
-                let token_prefix: String = token.chars().take(8).collect();
-                tx.execute(
-                    "INSERT INTO tasks (user_id, name, enabled, token_hash, token_prefix, retry_json, policy_json)
-                     VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![name, enabled as i64, token_hash, token_prefix, retry_json, policy_json],
+                let (task_id, issued) = task::create_in_tx(
+                    tx,
+                    raw_name,
+                    enabled,
+                    &resolved_bindings,
+                    item.get("retry"),
+                    item.get("policy"),
                 )
-                .expect("import task");
-                let task_id = tx.last_insert_rowid();
-                for (tpl_id, cids, fb_cids) in resolved_bindings {
-                    tx.execute(
-                        "INSERT INTO task_bindings (task_id, template_id, channel_ids_json, fallback_channel_ids_json)
-                         VALUES (?1, ?2, ?3, ?4)",
-                        params![
-                            task_id,
-                            tpl_id,
-                            json!(cids).to_string(),
-                            json!(fb_cids).to_string()
-                        ],
-                    )
-                    .expect("import task binding");
-                }
+                .map_err(|e| e.into_import_resp(&format!("task '{name}'")))?;
                 task_map.insert(name.to_string(), task_id);
-                task_tokens.insert(name.to_string(), json!(token));
+                task_tokens.insert(name.to_string(), json!(issued.plaintext));
                 imp_tasks += 1;
             }
         }
@@ -1231,7 +1253,8 @@ pub fn settings_import(state: &AppState, ctx: &ReqCtx) -> Resp {
                 return Err(err(400, "heartbeats must be an array"));
             };
             for item in arr {
-                let name = item["name"].as_str().unwrap_or("").trim();
+                let raw_name = item["name"].as_str().unwrap_or("");
+                let name = raw_name.trim();
                 if name.is_empty() {
                     return Err(err(400, "heartbeat name required"));
                 }
@@ -1241,10 +1264,7 @@ pub fn settings_import(state: &AppState, ctx: &ReqCtx) -> Resp {
                 }
                 let tname = item["task_name"].as_str().unwrap_or("").trim();
                 let Some(&task_id) = task_map.get(tname) else {
-                    return Err(err(
-                        400,
-                        &format!("heartbeat '{name}': unknown task '{tname}'"),
-                    ));
+                    return Err(err(400, &format!("heartbeat '{name}': unknown task '{tname}'")));
                 };
                 let tpl_name = item["template_name"].as_str().unwrap_or("").trim();
                 let Some(&tpl_id) = tpl_map.get(tpl_name) else {
@@ -1253,55 +1273,24 @@ pub fn settings_import(state: &AppState, ctx: &ReqCtx) -> Resp {
                         &format!("heartbeat '{name}': unknown template '{tpl_name}'"),
                     ));
                 };
-                let bound: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM task_bindings WHERE task_id = ?1 AND template_id = ?2",
-                        params![task_id, tpl_id],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-                if bound == 0 {
-                    return Err(err(
-                        400,
-                        &format!("heartbeat '{name}': template '{tpl_name}' not bound to task '{tname}'"),
-                    ));
-                }
-                let interval_secs = item["interval_secs"].as_i64().unwrap_or(0);
-                if !(1..=2_592_000).contains(&interval_secs) {
-                    return Err(err(
-                        400,
-                        &format!("heartbeat '{name}': interval_secs must be 1..=2592000"),
-                    ));
-                }
-                let grace_secs = item.get("grace_secs").and_then(Value::as_i64).unwrap_or(60);
-                if !(0..=86_400).contains(&grace_secs) {
-                    return Err(err(
-                        400,
-                        &format!("heartbeat '{name}': grace_secs must be 0..=86400"),
-                    ));
-                }
-                let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                let token = crate::auth::gen_task_token();
-                let token_hash = crate::auth::sha256_hex(&token);
-                let token_prefix: String = token.chars().take(8).collect();
-                tx.execute(
-                    "INSERT INTO heartbeats (user_id, name, enabled, token_hash, token_prefix,
-                                             task_id, template_id, interval_secs, grace_secs)
-                     VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![
-                        name,
-                        enabled as i64,
-                        token_hash,
-                        token_prefix,
+                let grace_secs = match item.get("grace_secs") {
+                    None => 60,
+                    Some(v) => v.as_i64().unwrap_or(-1),
+                };
+                let (_hb_id, issued) = heartbeat::create_in_tx(
+                    tx,
+                    HeartbeatCreate {
+                        name: raw_name,
+                        enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
                         task_id,
-                        tpl_id,
-                        interval_secs,
-                        grace_secs
-                    ],
+                        template_id: tpl_id,
+                        interval_secs: item["interval_secs"].as_i64().unwrap_or(0),
+                        grace_secs,
+                    },
                 )
-                .expect("import heartbeat");
+                .map_err(|e| e.into_import_resp(&format!("heartbeat '{name}'")))?;
                 hb_names.insert(name.to_string());
-                hb_tokens.insert(name.to_string(), json!(token));
+                hb_tokens.insert(name.to_string(), json!(issued.plaintext));
                 imp_heartbeats += 1;
             }
         }
@@ -1339,15 +1328,13 @@ pub fn settings_import(state: &AppState, ctx: &ReqCtx) -> Resp {
     }
 }
 
-/// 推送日志查询（兼作异步重试 drain 触发点）
+/// 推送日志查询（不再派生后台懒触发线程）
 pub fn messages_list(state: &Arc<AppState>, ctx: &ReqCtx) -> Resp {
-    crate::push::trigger_drain(state);
     (200, push_log::list_messages(&state.db, &ctx.query), None)
 }
 
-/// 概览统计（兼作异步重试 drain 触发点）
+/// 概览统计（不再派生后台懒触发线程）
 pub fn overview(state: &Arc<AppState>) -> Resp {
-    crate::push::trigger_drain(state);
     (200, push_log::overview(&state.db), None)
 }
 
@@ -1600,15 +1587,15 @@ mod tests {
             None,
         )
         .unwrap();
-        state.db.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO retry_queue (task_id, template_id, channel_id, title, body,
-                                          attempts, max_retries, base_ms, next_retry_at, last_error, kind)
-                 VALUES (1, 1, 1, 'm', 'b', 0, 0, 100, '2030-01-01 01:02:03', ?1, 'deferred')",
-                params![crate::push::MAINTENANCE_DEFERRED_ERR],
-            )
-            .unwrap();
-        });
+        crate::queue::enqueue_maintenance_deferred(
+            &state.db,
+            1,
+            1,
+            1,
+            &OutMessage::text("m", "b"),
+            "2030-01-01 01:02:03",
+            &crate::retry::RetryPolicy::default(),
+        );
         assert_eq!(settings_put(&state, &mk_ctx(json!({"maintenance_mode": "off"}))).0, 200);
         let due_now: i64 = state.db.with_conn(|conn| {
             conn.query_row(
@@ -1746,5 +1733,108 @@ mod tests {
             .db
             .with_conn(|c| c.query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0)).unwrap());
         assert_eq!(ch_cnt, 0);
+    }
+
+    #[test]
+    fn create_and_import_share_validation_and_export_normalizes_policies() {
+        let (_tmp, state) = test_state(Arc::new(FakeChannelSender::with_script(vec![])));
+
+        // CRUD 创建/更新统一校验空白名称与非对象 config
+        assert_eq!(
+            channels_create(&state, &mk_ctx(json!({"type": "webhook", "name": "   "}))).0,
+            400
+        );
+        assert_eq!(
+            channels_create(
+                &state,
+                &mk_ctx(json!({"type": "webhook", "name": "bad", "config": "not-an-object"}))
+            )
+            .0,
+            400
+        );
+        assert_eq!(
+            channels_create(
+                &state,
+                &mk_ctx(json!({"type": "webhook", "name": " trimmed ", "config": {"url": "http://127.0.0.1"}}))
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            channels_update(&state, 1, &mk_ctx(json!({"config": [1, 2]}))).0,
+            400
+        );
+        let (_, chs, _) = channels_list(&state);
+        assert_eq!(chs["channels"][0]["name"], "trimmed");
+
+        assert_eq!(templates_create(&state, &mk_ctx(json!({"name": "   "}))).0, 400);
+        assert_eq!(templates_create(&state, &mk_ctx(json!({"name": " tpl "}))).0, 200);
+        assert_eq!(templates_update(&state, 1, &mk_ctx(json!({"name": "  "}))).0, 400);
+        let (_, tpls, _) = templates_list(&state);
+        assert_eq!(tpls["templates"][0]["name"], "tpl");
+
+        // import 同样拒绝空白名称、非对象 config 与未绑定心跳
+        assert_eq!(
+            settings_import(&state, &mk_ctx(json!({"channels": [{"name": "   ", "type": "webhook"}]}))).0,
+            400
+        );
+        assert_eq!(
+            settings_import(&state, &mk_ctx(json!({"channels": [{"name": "x", "type": "webhook", "config": 123}]}))).0,
+            400
+        );
+
+        // 存量任务 retry_json/policy_json 损坏时，export 仍输出完整规范化默认对象
+        task::create(
+            &state.db,
+            "legacy-task",
+            &[task::BindingInput {
+                template_id: 1,
+                channel_ids: vec![1],
+                fallback_channel_ids: vec![],
+            }],
+            None,
+            None,
+        )
+        .unwrap();
+        state.db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tasks SET retry_json = 'broken', policy_json = 'bad' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        });
+        let (_, exp, _) = settings_export(&state, &mk_ctx(Value::Null));
+        assert_eq!(exp["tasks"][0]["retry"], RetryPolicy::default().to_json_value());
+        assert_eq!(exp["tasks"][0]["policy"], TaskPolicy::default().to_json_value());
+
+        // GET /api/settings 顶层返回服务端计算的 maintenance_active
+        assert_eq!(settings_get(&state).1["maintenance_active"], false);
+        assert_eq!(
+            settings_put(
+                &state,
+                &mk_ctx(json!({"maintenance_mode": "drop", "maintenance_until": ""}))
+            )
+            .0,
+            200
+        );
+        assert_eq!(settings_get(&state).1["maintenance_active"], true);
+        assert_eq!(
+            settings_put(
+                &state,
+                &mk_ctx(json!({"maintenance_mode": "defer", "maintenance_until": "2020-01-01 00:00:00"}))
+            )
+            .0,
+            200
+        );
+        assert_eq!(settings_get(&state).1["maintenance_active"], false);
+        assert_eq!(
+            settings_put(
+                &state,
+                &mk_ctx(json!({"maintenance_mode": "defer", "maintenance_until": "2035-01-01 00:00:00"}))
+            )
+            .0,
+            200
+        );
+        assert_eq!(settings_get(&state).1["maintenance_active"], true);
     }
 }

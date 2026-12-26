@@ -6,78 +6,24 @@
 // 依次执行：绑定校验 → minijinja 渲染 → 去重冷却 → 静默时段 → 主渠道并行投递(含限频/重试) → 备用降级。
 
 use crate::api_auth::{err, Resp};
-use crate::channels::OutMessage;
-use crate::db::Db;
 use crate::delivery::{self, DeliveryOutcome};
 use crate::http::ReqCtx;
-use crate::noise::{self, QuietOutcome};
+use crate::noise::{self, MaintenanceWindow, SuppressionDecision, SuppressionReason};
 use crate::push_log::{self, BatchRecorder, LogEntry};
-use crate::retry::{self, RetryDecision, RetryMode, RetryPolicy};
+use crate::queue;
 use crate::task::{self, Task};
 use crate::tmpl;
 use crate::AppState;
-use rusqlite::params;
 use serde_json::{json, Value};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::Instant;
 
 const MAX_MESSAGES: usize = 20; // 单次批量上限（设计 §5）
-pub const MAINTENANCE_DEFERRED_ERR: &str = "maintenance deferred";
-
-enum MaintenanceAction {
-    Drop,
-    Defer { until_utc: String },
-}
-
-fn active_maintenance(db: &Db) -> Option<MaintenanceAction> {
-    let (mode, until) = db.with_conn(|conn| {
-        let mode: String = conn
-            .query_row("SELECT value FROM settings WHERE key = 'maintenance_mode'", [], |r| r.get(0))
-            .unwrap_or_else(|_| "off".into());
-        let until: String = conn
-            .query_row("SELECT value FROM settings WHERE key = 'maintenance_until'", [], |r| r.get(0))
-            .unwrap_or_default();
-        (mode, until)
-    });
-    let until_trimmed = until.trim();
-    let now = chrono::Utc::now();
-    let parsed_until = if until_trimmed.is_empty() {
-        None
-    } else {
-        chrono::NaiveDateTime::parse_from_str(until_trimmed, "%Y-%m-%d %H:%M:%S")
-            .ok()
-            .map(|dt| dt.and_utc())
-    };
-    if let Some(u) = parsed_until {
-        if u <= now {
-            return None;
-        }
-    }
-    match mode.as_str() {
-        "drop" => Some(MaintenanceAction::Drop),
-        "defer" => {
-            let until_utc = parsed_until
-                .unwrap_or_else(|| now + chrono::Duration::minutes(10))
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string();
-            Some(MaintenanceAction::Defer { until_utc })
-        }
-        _ => None,
-    }
-}
 
 struct SendItem {
     template_ref: String,
     variables: Value,
     dedup_key: Option<String>,
-}
-
-fn utc_after_duration(wait: Duration) -> String {
-    let secs = (wait.as_secs_f64().ceil() as i64).max(1);
-    (chrono::Utc::now() + chrono::Duration::seconds(secs))
-        .format("%Y-%m-%d %H:%M:%S")
-        .to_string()
 }
 
 /// 供心跳失联/恢复等内部路径复用现有任务与模板投递链路
@@ -166,7 +112,8 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
             continue;
         }
 
-        // 1) 去重冷却检查（先查不写：仅在真正进入发送或延迟入队后写入有效期，静默 drop 不消耗冷却）
+        // 1) 统一时间参数化抑制判定门：去重冷却查重 → 全局维护窗口 → 任务静默时段
+        //    （维护 drop 与静默 drop 不消耗去重冷却，defer 与 deliver 写入冷却）
         let dedup_key_opt = (task.policy.cooldown_secs > 0).then(|| {
             noise::DedupCache::make_key(
                 task.id,
@@ -176,8 +123,16 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
                 &msg.body,
             )
         });
-        if let Some(ref dkey) = dedup_key_opt {
-            if state.dedup.is_suppressed(dkey) {
+        let maint = MaintenanceWindow::load(&state.db);
+        match noise::evaluate_suppression(
+            &maint,
+            &task.policy,
+            &state.dedup,
+            dedup_key_opt.as_deref(),
+            chrono::Utc::now(),
+            Instant::now(),
+        ) {
+            SuppressionDecision::Deduped => {
                 results.push(json!({
                     "msg": msg_idx,
                     "template": item.template_ref,
@@ -186,96 +141,82 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
                 }));
                 continue;
             }
-        }
-
-        // 1.5) 全局维护模式（drop 不消耗去重冷却；defer 标记冷却并入队 deferred）
-        if let Some(maint) = active_maintenance(&state.db) {
-            match maint {
-                MaintenanceAction::Drop => {
-                    results.push(json!({
-                        "msg": msg_idx,
-                        "template": item.template_ref,
-                        "status": "silenced",
-                        "reason": "maintenance",
-                        "retries": 0,
-                    }));
-                    continue;
-                }
-                MaintenanceAction::Defer { until_utc } => {
-                    if let Some(ref dkey) = dedup_key_opt {
-                        state.dedup.mark(dkey, task.policy.cooldown_secs);
-                    }
-                    for cid in &binding.channel_ids {
-                        enqueue_deferred(
-                            state,
-                            task.id,
-                            binding.template_id,
-                            *cid,
-                            &msg,
-                            &until_utc,
-                            MAINTENANCE_DEFERRED_ERR,
-                            &task.retry,
-                        );
-                    }
-                    state.scheduler.wake();
-                    results.push(json!({
-                        "msg": msg_idx,
-                        "template": item.template_ref,
-                        "status": "deferred",
-                        "reason": "maintenance",
-                        "deferred_until": until_utc,
-                        "retries": 0,
-                    }));
-                    continue;
-                }
+            SuppressionDecision::Silenced {
+                reason: SuppressionReason::Maintenance,
+            } => {
+                results.push(json!({
+                    "msg": msg_idx,
+                    "template": item.template_ref,
+                    "status": "silenced",
+                    "reason": "maintenance",
+                    "retries": 0,
+                }));
+                continue;
             }
-        }
-
-        // 2) 静默时段检查（drop 直接丢弃且不消耗去重冷却；defer 标记冷却并入队 deferred 至窗口结束）
-        if let Some(qh) = &task.policy.quiet_hours {
-            match qh.check_at(chrono::Utc::now()) {
-                Some(QuietOutcome::Drop) => {
-                    results.push(json!({
-                        "msg": msg_idx,
-                        "template": item.template_ref,
-                        "status": "silenced",
-                        "retries": 0,
-                    }));
-                    continue;
-                }
-                Some(QuietOutcome::Defer { until_utc }) => {
-                    if let Some(ref dkey) = dedup_key_opt {
-                        state.dedup.mark(dkey, task.policy.cooldown_secs);
-                    }
-                    let next_at = until_utc.format("%Y-%m-%d %H:%M:%S").to_string();
-                    for cid in &binding.channel_ids {
-                        enqueue_deferred(
-                            state,
-                            task.id,
-                            binding.template_id,
-                            *cid,
-                            &msg,
-                            &next_at,
-                            "quiet hours deferred",
-                            &task.retry,
-                        );
-                    }
-                    state.scheduler.wake();
-                    results.push(json!({
-                        "msg": msg_idx,
-                        "template": item.template_ref,
-                        "status": "deferred",
-                        "deferred_until": next_at,
-                        "retries": 0,
-                    }));
-                    continue;
-                }
-                None => {}
+            SuppressionDecision::Silenced {
+                reason: SuppressionReason::QuietHours,
+            } => {
+                results.push(json!({
+                    "msg": msg_idx,
+                    "template": item.template_ref,
+                    "status": "silenced",
+                    "retries": 0,
+                }));
+                continue;
             }
-        }
-
-        if let Some(ref dkey) = dedup_key_opt {
-            state.dedup.mark(dkey, task.policy.cooldown_secs);
+            SuppressionDecision::Defer {
+                until_utc,
+                reason: SuppressionReason::Maintenance,
+            } => {
+                for cid in &binding.channel_ids {
+                    queue::enqueue_maintenance_deferred(
+                        &state.db,
+                        task.id,
+                        binding.template_id,
+                        *cid,
+                        &msg,
+                        &until_utc,
+                        &task.retry,
+                    );
+                }
+                state.scheduler.wake();
+                results.push(json!({
+                    "msg": msg_idx,
+                    "template": item.template_ref,
+                    "status": "deferred",
+                    "reason": "maintenance",
+                    "deferred_until": until_utc,
+                    "retries": 0,
+                }));
+                continue;
+            }
+            SuppressionDecision::Defer {
+                until_utc,
+                reason: SuppressionReason::QuietHours,
+            } => {
+                for cid in &binding.channel_ids {
+                    queue::enqueue_deferred(
+                        &state.db,
+                        task.id,
+                        binding.template_id,
+                        *cid,
+                        &msg,
+                        &until_utc,
+                        "quiet hours deferred",
+                        &task.retry,
+                    );
+                }
+                state.scheduler.wake();
+                results.push(json!({
+                    "msg": msg_idx,
+                    "template": item.template_ref,
+                    "status": "deferred",
+                    "deferred_until": until_utc,
+                    "retries": 0,
+                }));
+                continue;
+            }
+            SuppressionDecision::Deliver => {}
         }
 
         // 3) 主渠道：先短锁拆分可用与缺失/停用渠道
@@ -326,9 +267,9 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
 
             // 渠道级限频拦截 → 入队 deferred，避免触发上游限流封禁
             if let Some(wait) = outcome.rate_limited_wait {
-                let next_at = utc_after_duration(wait);
-                enqueue_deferred(
-                    state,
+                let next_at = queue::utc_after_duration(wait);
+                queue::enqueue_deferred(
+                    &state.db,
                     task.id,
                     binding.template_id,
                     outcome.channel_id,
@@ -351,15 +292,15 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
                 continue;
             }
 
-            // async 模式首发失败 → 入队，终态日志与最终 retries 由 drain 写
+            // async 模式首发失败 → 入队，终态日志与最终 retries 由 queue::drain 写
             if !outcome.ok && task.retry.active() && task.retry.is_async() {
-                enqueue_retry(
-                    state,
+                queue::enqueue_retry(
+                    &state.db,
                     task.id,
                     binding.template_id,
                     outcome.channel_id,
                     &msg,
-                    outcome.error.clone(),
+                    outcome.error.as_deref(),
                     &task.retry,
                 );
                 state.scheduler.wake();
@@ -429,9 +370,9 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
                 let outcome =
                     delivery::deliver_sync(&*state.sender, Some(&state.rate_limiter), ch, &msg, &task.retry);
                 if let Some(wait) = outcome.rate_limited_wait {
-                    let next_at = utc_after_duration(wait);
-                    enqueue_deferred(
-                        state,
+                    let next_at = queue::utc_after_duration(wait);
+                    queue::enqueue_deferred(
+                        &state.db,
                         task.id,
                         binding.template_id,
                         outcome.channel_id,
@@ -479,423 +420,12 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
     }
 
     push_log::maybe_cleanup(&state.db);
-    trigger_drain(state);
     let ok = results.iter().all(|r| r["status"] == "ok");
     (200, json!({"ok": ok, "batch_id": batch.batch_id(), "results": results}), None)
 }
 
 // ---------------------------------------------------------------------------
-// 异步重试与延迟队列：入队 / 查询 / 取消 / drain
-// ---------------------------------------------------------------------------
-
-fn enqueue_retry(
-    state: &AppState,
-    task_id: i64,
-    template_id: i64,
-    channel_id: i64,
-    msg: &OutMessage,
-    error: Option<String>,
-    retry: &RetryPolicy,
-) {
-    let wait = retry::ms_modifier(retry::backoff_ms(retry.base_ms, 1));
-    state.db.with_conn(|conn| {
-        conn.execute(
-            "INSERT INTO retry_queue (task_id, template_id, channel_id, title, body,
-                                      attempts, max_retries, base_ms, next_retry_at, last_error, kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, datetime('now', ?8), ?9, ?10)",
-            params![
-                task_id,
-                template_id,
-                channel_id,
-                msg.title,
-                msg.body,
-                retry.max as i64,
-                retry.base_ms as i64,
-                wait,
-                error,
-                retry::KIND_RETRY,
-            ],
-        )
-        .expect("enqueue retry");
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn enqueue_deferred(
-    state: &AppState,
-    task_id: i64,
-    template_id: i64,
-    channel_id: i64,
-    msg: &OutMessage,
-    next_retry_at_utc: &str,
-    reason: &str,
-    retry: &RetryPolicy,
-) {
-    let max_retries = if retry.active() && retry.is_async() {
-        retry.max as i64
-    } else {
-        0
-    };
-    state.db.with_conn(|conn| {
-        conn.execute(
-            "INSERT INTO retry_queue (task_id, template_id, channel_id, title, body,
-                                      attempts, max_retries, base_ms, next_retry_at, last_error, kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                task_id,
-                template_id,
-                channel_id,
-                msg.title,
-                msg.body,
-                max_retries,
-                retry.base_ms as i64,
-                next_retry_at_utc,
-                reason,
-                retry::KIND_DEFERRED,
-            ],
-        )
-        .expect("enqueue deferred");
-    });
-}
-
-/// 列出待重试与延迟队列条目（GET /api/queue）
-pub fn list_queue(db: &Db) -> Value {
-    db.with_conn(|conn| {
-        let mut stmt = conn
-            .prepare(
-                "SELECT q.id, q.task_id, t.name, q.template_id, q.channel_id, c.name,
-                        q.kind, q.title, q.attempts, q.max_retries, q.next_retry_at,
-                        q.last_error, q.created_at
-                 FROM retry_queue q
-                 LEFT JOIN tasks t ON t.id = q.task_id
-                 LEFT JOIN channels c ON c.id = q.channel_id
-                 ORDER BY q.next_retry_at ASC, q.id ASC",
-            )
-            .unwrap();
-        let items: Vec<Value> = stmt
-            .query_map([], |r| {
-                Ok(json!({
-                    "id": r.get::<_, i64>(0)?,
-                    "task_id": r.get::<_, i64>(1)?,
-                    "task_name": r.get::<_, Option<String>>(2)?,
-                    "template_id": r.get::<_, Option<i64>>(3)?,
-                    "channel_id": r.get::<_, Option<i64>>(4)?,
-                    "channel_name": r.get::<_, Option<String>>(5)?,
-                    "kind": r.get::<_, String>(6)?,
-                    "title": r.get::<_, String>(7)?,
-                    "attempts": r.get::<_, i64>(8)?,
-                    "max_retries": r.get::<_, i64>(9)?,
-                    "next_retry_at": r.get::<_, String>(10)?,
-                    "last_error": r.get::<_, Option<String>>(11)?,
-                    "created_at": r.get::<_, String>(12)?,
-                }))
-            })
-            .unwrap()
-            .flatten()
-            .collect();
-        json!({"items": items, "total": items.len()})
-    })
-}
-
-/// 取消指定队列条目（DELETE /api/queue/:id）
-pub fn delete_queue_item(db: &Db, id: i64) -> bool {
-    db.with_conn(|conn| {
-        conn.execute("DELETE FROM retry_queue WHERE id = ?1", params![id])
-            .unwrap_or(0)
-            > 0
-    })
-}
-
-/// 计算最近一条启用队列项距今的建议休眠时长，供单定时线程按需 wait_timeout
-pub fn next_due_wait(db: &Db, max_wait: Duration) -> Duration {
-    let secs: Option<i64> = db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT MIN(CAST((julianday(q.next_retry_at) - julianday('now')) * 86400.0 AS INTEGER))
-             FROM retry_queue q JOIN tasks t ON t.id = q.task_id
-             WHERE t.enabled = 1",
-            [],
-            |r| r.get(0),
-        )
-        .ok()
-        .flatten()
-    });
-    match secs {
-        Some(s) if s <= 0 => Duration::from_millis(50),
-        Some(s) => Duration::from_secs(s as u64).min(max_wait),
-        None => max_wait,
-    }
-}
-
-/// 懒触发 drain：已有 drain 在跑则直接返回；否则 spawn 临时线程执行，请求零阻塞。
-pub fn trigger_drain(state: &Arc<AppState>) {
-    if state.drain_inflight.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let st = Arc::clone(state);
-    std::thread::spawn(move || {
-        let _guard = st.inflight.enter();
-        drain(&st);
-        st.drain_inflight.store(false, Ordering::SeqCst);
-    });
-}
-
-struct DueRow {
-    id: i64,
-    task_id: i64,
-    template_id: i64,
-    channel_id: i64,
-    title: String,
-    body: String,
-    attempts: i64,
-    max_retries: i64,
-    base_ms: i64,
-    next_retry_at: String,
-    kind: String,
-    format: crate::channels::MessageFormat,
-}
-
-/// drain 主体（供单定时线程与懒触发/手动触发共用）
-pub fn drain(state: &Arc<AppState>) {
-    // 1) 过期清扫：kind='retry' 采用 1h 过期窗，kind='deferred' 采用 24h 过期窗
-    let expired: Vec<(i64, i64, i64, i64, String, String, i64, String)> =
-        state.db.with_conn(|conn| {
-            conn.prepare(
-                "SELECT id, task_id, template_id, channel_id, title, body, attempts, kind
-                 FROM retry_queue
-                 WHERE (kind = ?1 AND created_at < datetime('now', ?2))
-                    OR (kind = ?3 AND created_at < datetime('now', ?4))",
-            )
-            .and_then(|mut stmt| {
-                let rows: Vec<_> = stmt
-                    .query_map(
-                        params![
-                            retry::KIND_RETRY,
-                            format!("-{} seconds", retry::STALE_SECS),
-                            retry::KIND_DEFERRED,
-                            format!("-{} seconds", retry::DEFERRED_STALE_SECS),
-                        ],
-                        |r| {
-                            Ok((
-                                r.get(0)?,
-                                r.get(1)?,
-                                r.get(2)?,
-                                r.get(3)?,
-                                r.get(4)?,
-                                r.get(5)?,
-                                r.get(6)?,
-                                r.get(7)?,
-                            ))
-                        },
-                    )?
-                    .flatten()
-                    .collect();
-                Ok(rows)
-            })
-            .unwrap_or_default()
-        });
-    for (id, task_id, template_id, channel_id, title, body, attempts, kind) in expired {
-        push_log::finalize_retry_log(
-            &state.db,
-            id,
-            LogEntry {
-                task_id,
-                template_id,
-                channel_id,
-                title: &title,
-                body: &body,
-                ok: false,
-                via_proxy: false,
-                error: Some("retry expired"),
-                cost_ms: 0,
-                retries: retry::expired_retries(attempts),
-            },
-        );
-        log::info!("queue {id} (kind={kind}): expired");
-    }
-
-    // 2) 到期行（JOIN tasks 过滤禁用任务：禁用可逆，启用后继续）
-    let due: Vec<DueRow> = state.db.with_conn(|conn| {
-        conn.prepare(
-            "SELECT q.id, q.task_id, q.template_id, q.channel_id, q.title, q.body,
-                    q.attempts, q.max_retries, q.base_ms, q.next_retry_at, q.kind,
-                    COALESCE(tp.format, 'text')
-             FROM retry_queue q
-             JOIN tasks t ON t.id = q.task_id
-             LEFT JOIN templates tp ON tp.id = q.template_id
-             WHERE q.next_retry_at <= datetime('now') AND t.enabled = 1
-             ORDER BY q.next_retry_at LIMIT ?1",
-        )
-        .and_then(|mut stmt| {
-            let rows: Vec<DueRow> = stmt
-                .query_map(params![retry::DRAIN_BATCH as i64], |r| {
-                    let fmt_str: String = r.get(11)?;
-                    Ok(DueRow {
-                        id: r.get(0)?,
-                        task_id: r.get(1)?,
-                        template_id: r.get(2)?,
-                        channel_id: r.get(3)?,
-                        title: r.get(4)?,
-                        body: r.get(5)?,
-                        attempts: r.get(6)?,
-                        max_retries: r.get(7)?,
-                        base_ms: r.get(8)?,
-                        next_retry_at: r.get(9)?,
-                        kind: r.get(10)?,
-                        format: crate::channels::MessageFormat::from_stored(&fmt_str),
-                    })
-                })?
-                .flatten()
-                .collect();
-            Ok(rows)
-        })
-        .unwrap_or_default()
-    });
-
-    for row in due {
-        let Some(ch) = delivery::load_channel(&state.db, row.channel_id, false) else {
-            push_log::finalize_retry_log(
-                &state.db,
-                row.id,
-                LogEntry {
-                    task_id: row.task_id,
-                    template_id: row.template_id,
-                    channel_id: row.channel_id,
-                    title: &row.title,
-                    body: &row.body,
-                    ok: false,
-                    via_proxy: false,
-                    error: Some(delivery::MISSING_CHANNEL_ERR),
-                    cost_ms: 0,
-                    retries: retry::expired_retries(row.attempts),
-                },
-            );
-            continue;
-        };
-
-        // 乐观占位：短锁内推进 next_retry_at，防止多路 drain 并发双发
-        let wait = retry::ms_modifier(retry::backoff_ms(
-            row.base_ms.max(1) as u64,
-            (row.attempts + 1) as u32,
-        ));
-        let claimed = state.db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE retry_queue SET next_retry_at = datetime('now', ?1)
-                 WHERE id = ?2 AND next_retry_at = ?3",
-                params![wait, row.id, row.next_retry_at],
-            )
-            .unwrap_or(0)
-                == 1
-        });
-        if !claimed {
-            continue;
-        }
-
-        // 出队前检查渠道级限频，仍超速则推迟到下个窗口（不计入失败尝试）
-        if let Err(rl_wait) = state
-            .rate_limiter
-            .try_acquire(ch.id, delivery::config_rate_limit(&ch.config))
-        {
-            let next_at = utc_after_duration(rl_wait);
-            state.db.with_conn(|conn| {
-                conn.execute(
-                    "UPDATE retry_queue SET next_retry_at = ?1, last_error = ?2 WHERE id = ?3",
-                    params![next_at, delivery::RATE_LIMITED_ERR, row.id],
-                )
-                .ok();
-            });
-            continue;
-        }
-
-        let msg = OutMessage {
-            title: row.title.clone(),
-            body: row.body.clone(),
-            format: row.format,
-        };
-        let receipt = state.sender.send(&ch.ctype, &ch.config, &msg);
-        let attempts_now = (row.attempts + 1) as u32;
-        if receipt.ok {
-            push_log::finalize_retry_log(
-                &state.db,
-                row.id,
-                LogEntry {
-                    task_id: row.task_id,
-                    template_id: row.template_id,
-                    channel_id: row.channel_id,
-                    title: &row.title,
-                    body: &row.body,
-                    ok: true,
-                    via_proxy: receipt.via_proxy,
-                    error: None,
-                    cost_ms: receipt.cost_ms,
-                    retries: (attempts_now - 1) as i64,
-                },
-            );
-            log::info!("queue {} (kind={}): ok after {attempts_now} attempts", row.id, row.kind);
-            continue;
-        }
-
-        // 延迟条目若未开异步重试（max_retries == 0），首次真实发送失败即终态落库
-        if row.kind == retry::KIND_DEFERRED && row.max_retries <= 0 {
-            push_log::finalize_retry_log(
-                &state.db,
-                row.id,
-                LogEntry {
-                    task_id: row.task_id,
-                    template_id: row.template_id,
-                    channel_id: row.channel_id,
-                    title: &row.title,
-                    body: &row.body,
-                    ok: false,
-                    via_proxy: receipt.via_proxy,
-                    error: receipt.error.as_deref(),
-                    cost_ms: receipt.cost_ms,
-                    retries: 0,
-                },
-            );
-            continue;
-        }
-
-        let snapshot = RetryPolicy {
-            enabled: true,
-            max: row.max_retries.max(0) as u32,
-            mode: RetryMode::Async,
-            base_ms: row.base_ms.max(1) as u64,
-        };
-        match snapshot.next_after_failure(attempts_now) {
-            RetryDecision::Exhausted { retries } => {
-                push_log::finalize_retry_log(
-                    &state.db,
-                    row.id,
-                    LogEntry {
-                        task_id: row.task_id,
-                        template_id: row.template_id,
-                        channel_id: row.channel_id,
-                        title: &row.title,
-                        body: &row.body,
-                        ok: false,
-                        via_proxy: receipt.via_proxy,
-                        error: receipt.error.as_deref(),
-                        cost_ms: receipt.cost_ms,
-                        retries: retries as i64,
-                    },
-                );
-                log::warn!("queue {}: exhausted after {attempts_now} attempts", row.id);
-            }
-            RetryDecision::Wait { .. } => {
-                state.db.with_conn(|conn| {
-                    conn.execute(
-                        "UPDATE retry_queue SET attempts = ?1, kind = ?2, last_error = ?3 WHERE id = ?4",
-                        params![attempts_now as i64, retry::KIND_RETRY, receipt.error, row.id],
-                    )
-                    .expect("update retry attempts");
-                });
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 两个 HTTP 入口
+// 三个 HTTP 入口
 // ---------------------------------------------------------------------------
 
 fn parse_push_query_overrides(query: &str) -> (Option<String>, Option<String>) {
@@ -1055,7 +585,7 @@ mod tests {
             conn.execute(
                 "INSERT INTO channels (user_id, type, name, config_json, enabled)
                  VALUES (1, 'webhook', 'hook', '{\"url\":\"http://127.0.0.1:1/x\"}', ?1)",
-                params![ch_enabled as i64],
+                rusqlite::params![ch_enabled as i64],
             )
             .unwrap();
             let cid = conn.last_insert_rowid();
@@ -1077,10 +607,7 @@ mod tests {
     }
 
     fn queue_count(state: &AppState) -> i64 {
-        state.db.with_conn(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM retry_queue", [], |r| r.get(0))
-                .unwrap()
-        })
+        state.db.with_conn(queue::depth_in_conn).total()
     }
 
     fn log_rows(state: &AppState) -> Vec<(String, i64, Option<String>, Option<i64>, i64)> {
@@ -1092,15 +619,6 @@ mod tests {
                 .flatten()
                 .collect()
         })
-    }
-
-    fn wait_lazy_drain(state: &AppState) {
-        let start = std::time::Instant::now();
-        while state.drain_inflight.load(Ordering::SeqCst) {
-            assert!(start.elapsed() < Duration::from_secs(2), "lazy drain stuck");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(state.inflight.wait_idle(Duration::from_secs(2)));
     }
 
     #[test]
@@ -1192,7 +710,6 @@ mod tests {
                 dedup_key: None,
             }],
         );
-        wait_lazy_drain(&state);
         assert_eq!(code, 200);
         assert_eq!(body["batch_id"], Value::Null);
         assert_eq!(body["results"][0]["status"], "retrying");
@@ -1206,43 +723,13 @@ mod tests {
             )
             .unwrap();
         });
-        drain(&state);
+        queue::drain(&state);
         assert_eq!(queue_count(&state), 0);
         let logs = log_rows(&state);
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].0, "ok");
         assert_eq!(logs[0].1, 1);
         assert_eq!(logs[0].3, Some(logs[0].4));
-    }
-
-    #[test]
-    fn enqueue_retry_subsecond_base_ms_is_strictly_future() {
-        let sender = Arc::new(FakeChannelSender::with_script(vec![]));
-        let (_tmp, state) = test_state(sender);
-        let (tpl, cid, _token) = seed_task_with_channel(&state, None, None, true);
-        enqueue_retry(
-            &state,
-            1,
-            tpl,
-            cid,
-            &OutMessage::text("t", "b"),
-            Some("err".into()),
-            &RetryPolicy {
-                enabled: true,
-                max: 3,
-                mode: RetryMode::Async,
-                base_ms: 100,
-            },
-        );
-        let is_future: i64 = state.db.with_conn(|conn| {
-            conn.query_row(
-                "SELECT next_retry_at > created_at FROM retry_queue",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap()
-        });
-        assert_eq!(is_future, 1);
     }
 
     #[test]
@@ -1333,9 +820,6 @@ mod tests {
         assert_eq!(bf["results"][0]["status"], "deferred");
         assert_eq!(queue_count(&state), 1);
 
-        // 等待步骤 2 触发的懒 drain 线程收口，避免与后续 backdate + drain(&state_def) 竞态
-        wait_lazy_drain(&state);
-
         // 3) 2 小时前的 deferred 条目不应被 1 小时过期规则清扫
         state.db.with_conn(|conn| {
             conn.execute(
@@ -1350,7 +834,7 @@ mod tests {
             state.cfg.clone(),
             sender_def.clone(),
         );
-        drain(&state_def);
+        queue::drain(&state_def);
         assert_eq!(queue_count(&state_def), 0);
         assert_eq!(sender_def.calls(), 1);
     }
@@ -1415,139 +899,6 @@ mod tests {
     }
 
     #[test]
-    fn drain_exhausts_continues_skips_disabled_and_finalizes_missing() {
-        let sender = Arc::new(FakeChannelSender::with_script(vec![
-            FakeChannelSender::fail("x"),
-            FakeChannelSender::fail("y"),
-        ]));
-        let (_tmp, state) = test_state(sender);
-        let (_tpl, cid, _token) = seed_task_with_channel(&state, None, None, true);
-
-        state.db.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO retry_queue (task_id, template_id, channel_id, title, body,
-                                          attempts, max_retries, base_ms, next_retry_at)
-                 VALUES (1, 1, ?1, 't', 'b', 1, 1, 100, datetime('now', '-1 second'))",
-                params![cid],
-            )
-            .unwrap();
-        });
-        drain(&state);
-        assert_eq!(queue_count(&state), 0);
-        assert_eq!(log_rows(&state)[0].1, 1);
-
-        state.db.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO retry_queue (task_id, template_id, channel_id, title, body,
-                                          attempts, max_retries, base_ms, next_retry_at)
-                 VALUES (1, 1, ?1, 't', 'b', 1, 3, 100, datetime('now', '-1 second'))",
-                params![cid],
-            )
-            .unwrap();
-        });
-        drain(&state);
-        assert_eq!(queue_count(&state), 1);
-        let att: i64 = state.db.with_conn(|conn| {
-            conn.query_row("SELECT attempts FROM retry_queue", [], |r| r.get(0)).unwrap()
-        });
-        assert_eq!(att, 2);
-
-        state.db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE retry_queue SET next_retry_at = datetime('now', '-1 second')",
-                [],
-            )
-            .unwrap();
-            conn.execute("UPDATE tasks SET enabled = 0 WHERE id = 1", []).unwrap();
-        });
-        drain(&state);
-        assert_eq!(queue_count(&state), 1);
-
-        state.db.with_conn(|conn| {
-            conn.execute("UPDATE tasks SET enabled = 1 WHERE id = 1", []).unwrap();
-            conn.execute("DELETE FROM channels WHERE id = ?1", params![cid]).unwrap();
-        });
-        drain(&state);
-        assert_eq!(queue_count(&state), 0);
-        let last = log_rows(&state).pop().unwrap();
-        assert_eq!(last.2.as_deref(), Some(delivery::MISSING_CHANNEL_ERR));
-    }
-
-    #[test]
-    fn drain_expired_logs_actual_retries_count_and_24h_deferred_expiry() {
-        let sender = Arc::new(FakeChannelSender::with_script(vec![]));
-        let (_tmp, state) = test_state(sender);
-        let (_tpl, cid, _token) = seed_task_with_channel(&state, None, None, true);
-        state.db.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO retry_queue (task_id, template_id, channel_id, title, body,
-                                          attempts, max_retries, base_ms, next_retry_at, created_at, kind)
-                 VALUES (1, 1, ?1, 't1', 'b', 1, 3, 100, datetime('now', '-2 hours'), datetime('now', '-2 hours'), 'retry')",
-                params![cid],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO retry_queue (task_id, template_id, channel_id, title, body,
-                                          attempts, max_retries, base_ms, next_retry_at, created_at, kind)
-                 VALUES (1, 1, ?1, 't2', 'b', 2, 3, 100, datetime('now', '-2 hours'), datetime('now', '-2 hours'), 'retry')",
-                params![cid],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO retry_queue (task_id, template_id, channel_id, title, body,
-                                          attempts, max_retries, base_ms, next_retry_at, created_at, kind)
-                 VALUES (1, 1, ?1, 't3', 'b', 0, 0, 100, datetime('now', '-25 hours'), datetime('now', '-25 hours'), 'deferred')",
-                params![cid],
-            )
-            .unwrap();
-        });
-        drain(&state);
-        let logs = log_rows(&state);
-        assert_eq!(logs.len(), 3);
-        assert_eq!(logs[0].1, 0);
-        assert_eq!(logs[1].1, 1);
-        assert_eq!(logs[2].1, 0);
-        assert_eq!(logs[2].2.as_deref(), Some("retry expired"));
-    }
-
-    #[test]
-    fn drain_optimistic_claim_skips_row_claimed_concurrently() {
-        let state_slot: Arc<std::sync::Mutex<Option<Arc<AppState>>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let slot_cb = Arc::clone(&state_slot);
-        let sender = Arc::new(FakeChannelSender::with_callback(move |_, _, _, idx| {
-            if idx == 0 {
-                let st = slot_cb.lock().unwrap().as_ref().unwrap().clone();
-                st.db.with_conn(|conn| {
-                    conn.execute(
-                        "UPDATE retry_queue SET next_retry_at = datetime('now', '+60 seconds') WHERE id = 2",
-                        [],
-                    )
-                    .unwrap();
-                });
-            }
-            FakeChannelSender::ok()
-        }));
-        let (_tmp, state) = test_state(sender.clone());
-        *state_slot.lock().unwrap() = Some(Arc::clone(&state));
-        let (_tpl, cid, _token) = seed_task_with_channel(&state, None, None, true);
-        state.db.with_conn(|conn| {
-            for i in 1..=2 {
-                conn.execute(
-                    "INSERT INTO retry_queue (task_id, template_id, channel_id, title, body,
-                                              attempts, max_retries, base_ms, next_retry_at)
-                     VALUES (1, 1, ?1, ?2, 'b', 1, 3, 100, datetime('now', '-1 second'))",
-                    params![cid, format!("m{i}")],
-                )
-                .unwrap();
-            }
-        });
-        drain(&state);
-        assert_eq!(sender.calls(), 1);
-        assert_eq!(queue_count(&state), 1);
-    }
-
-    #[test]
     fn tasks_test_releases_db_lock_during_send() {
         let state_slot: Arc<std::sync::Mutex<Option<Arc<AppState>>>> =
             Arc::new(std::sync::Mutex::new(None));
@@ -1602,17 +953,17 @@ mod tests {
                 "INSERT INTO retry_queue (task_id, template_id, channel_id, title, body,
                                           attempts, max_retries, base_ms, next_retry_at, kind)
                  VALUES (1, ?1, ?2, 'queued', 'body', 0, 0, 100, datetime('now', '+1 hour'), 'deferred')",
-                params![tpl_id, cid],
+                rusqlite::params![tpl_id, cid],
             )
             .unwrap();
         });
-        let q = list_queue(&state.db);
+        let q = queue::list(&state.db);
         assert_eq!(q["total"], 1);
         assert_eq!(q["items"][0]["kind"], "deferred");
         let qid = q["items"][0]["id"].as_i64().unwrap();
-        assert!(delete_queue_item(&state.db, qid));
-        assert!(!delete_queue_item(&state.db, qid));
-        assert_eq!(list_queue(&state.db)["total"], 0);
+        assert!(queue::cancel(&state.db, qid));
+        assert!(!queue::cancel(&state.db, qid));
+        assert_eq!(queue::list(&state.db)["total"], 0);
     }
 
     #[test]
@@ -1803,16 +1154,13 @@ mod tests {
         assert_eq!(r3["results"][0]["reason"], "maintenance");
         assert_eq!(queue_count(&state), 1);
 
-        // 等待 do_push 触发的懒 drain 线程收口，避免与紧随的显式 drain(&state) 竞态
-        wait_lazy_drain(&state);
-
         assert_eq!(crate::api_admin::settings_put(&state, &mk_settings(json!({"maintenance_mode": "off"}))).0, 200);
-        drain(&state);
+        assert_eq!(queue::drain(&state), 1);
         assert_eq!(queue_count(&state), 0);
         assert_eq!(sender.calls(), 2);
 
         // 4) maintenance_until 已过期视同 off
         assert_eq!(crate::api_admin::settings_put(&state, &mk_settings(json!({"maintenance_mode": "drop", "maintenance_until": "2020-01-01 00:00:00"}))).0, 200);
-        assert!(active_maintenance(&state.db).is_none());
+        assert!(!MaintenanceWindow::load(&state.db).is_active_at(chrono::Utc::now()));
     }
 }

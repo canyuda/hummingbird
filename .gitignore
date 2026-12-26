@@ -10,3 +10,5 @@ web/node_modules/
 bin/
 # 本地前端开发代理目标（私人环境地址，不入库）
 web/.env.local
+# Python 字节码缓存
+__pycache__/

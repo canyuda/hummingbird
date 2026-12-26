@@ -3,7 +3,9 @@
 // 约束：不引入时区数据库 crate，保持 chrono default-features = false（仅 UTC）。
 
 use crate::auth;
+use crate::db::Db;
 use chrono::{DateTime, Timelike, Utc};
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -240,8 +242,7 @@ impl DedupCache {
     }
 
     /// 仅检查键是否在冷却窗口内，不写入有效期
-    pub fn is_suppressed(&self, key: &str) -> bool {
-        let now = Instant::now();
+    pub fn is_suppressed_at(&self, key: &str, now: Instant) -> bool {
         self.entries
             .lock()
             .unwrap()
@@ -249,35 +250,15 @@ impl DedupCache {
             .is_some_and(|exp| now < *exp)
     }
 
-    /// 写入去重冷却有效期（仅在消息真正进入发送或入队后调用）
-    pub fn mark(&self, key: &str, cooldown_secs: u64) {
+    /// 写入去重冷却有效期（仅在消息真正进入发送或延迟入队后调用）
+    pub fn mark_at(&self, key: &str, cooldown_secs: u64, now: Instant) {
         if cooldown_secs == 0 {
             return;
         }
         self.entries
             .lock()
             .unwrap()
-            .insert(key.to_string(), Instant::now() + Duration::from_secs(cooldown_secs));
-    }
-
-    /// 判断键是否在冷却窗口内；未命中时立即写入新有效期并返回 false。
-    #[allow(dead_code)]
-    pub fn check_and_mark(&self, key: &str, cooldown_secs: u64) -> bool {
-        self.check_and_mark_at(key, cooldown_secs, Instant::now())
-    }
-
-    pub fn check_and_mark_at(&self, key: &str, cooldown_secs: u64, now: Instant) -> bool {
-        if cooldown_secs == 0 {
-            return false;
-        }
-        let mut map = self.entries.lock().unwrap();
-        if let Some(exp) = map.get(key) {
-            if now < *exp {
-                return true;
-            }
-        }
-        map.insert(key.to_string(), now + Duration::from_secs(cooldown_secs));
-        false
+            .insert(key.to_string(), now + Duration::from_secs(cooldown_secs));
     }
 
     /// 清理过期条目，返回移除数量
@@ -291,6 +272,211 @@ impl DedupCache {
         map.retain(|_, exp| now < *exp);
         before - map.len()
     }
+}
+
+// ---------------------------------------------------------------------------
+// 全局维护模式与统一时间参数化抑制判定门
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MaintenanceMode {
+    #[default]
+    Off,
+    Drop,
+    Defer,
+}
+
+impl MaintenanceMode {
+    pub fn from_input(v: &Value) -> Result<Self, String> {
+        let s = v.as_str().map(str::trim).unwrap_or("");
+        match s {
+            "off" => Ok(Self::Off),
+            "drop" => Ok(Self::Drop),
+            "defer" => Ok(Self::Defer),
+            _ => Err("maintenance_mode must be off, drop or defer".into()),
+        }
+    }
+
+    pub fn from_stored(s: &str) -> Self {
+        match s.trim() {
+            "drop" => Self::Drop,
+            "defer" => Self::Defer,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Drop => "drop",
+            Self::Defer => "defer",
+        }
+    }
+}
+
+/// 校验并归一化 maintenance_until 为 "" 或 UTC "%Y-%m-%d %H:%M:%S"
+pub fn normalize_maintenance_until(v: &Value) -> Result<String, String> {
+    let s = match v {
+        Value::Null => "",
+        Value::String(s) => s.trim(),
+        _ => return Err("maintenance_until must be empty or UTC datetime".into()),
+    };
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+        return Ok(dt.format("%Y-%m-%d %H:%M:%S").to_string());
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Ok(dt.with_timezone(&Utc).format("%Y-%m-%d %H:%M:%S").to_string());
+    }
+    Err("maintenance_until must be 'YYYY-MM-DD HH:MM:SS' or RFC3339 UTC".into())
+}
+
+fn parse_stored_utc(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        return Some(dt.and_utc());
+    }
+    DateTime::parse_from_rfc3339(trimmed)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MaintenanceWindow {
+    pub mode: MaintenanceMode,
+    pub until: Option<DateTime<Utc>>,
+}
+
+impl MaintenanceWindow {
+    pub fn from_stored(mode_raw: &str, until_raw: &str) -> Self {
+        Self {
+            mode: MaintenanceMode::from_stored(mode_raw),
+            until: parse_stored_utc(until_raw),
+        }
+    }
+
+    pub fn load_from_conn(conn: &Connection) -> Self {
+        let mode: String = conn
+            .query_row("SELECT value FROM settings WHERE key = 'maintenance_mode'", [], |r| r.get(0))
+            .unwrap_or_else(|_| "off".into());
+        let until: String = conn
+            .query_row("SELECT value FROM settings WHERE key = 'maintenance_until'", [], |r| r.get(0))
+            .unwrap_or_default();
+        Self::from_stored(&mode, &until)
+    }
+
+    pub fn load(db: &Db) -> Self {
+        db.with_conn(Self::load_from_conn)
+    }
+
+    pub fn is_active_at(&self, now_utc: DateTime<Utc>) -> bool {
+        self.mode != MaintenanceMode::Off && self.until.is_none_or(|u| u > now_utc)
+    }
+
+    /// 维护激活且存在截止时间时，返回距到期唤醒的剩余时长（至少 50ms）；无限期或未激活返回 None
+    pub fn remaining_until(&self, now_utc: DateTime<Utc>) -> Option<Duration> {
+        if !self.is_active_at(now_utc) {
+            return None;
+        }
+        let until = self.until?;
+        let rem = (until - now_utc).to_std().unwrap_or(Duration::ZERO);
+        Some(rem.max(Duration::from_millis(50)))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuppressionReason {
+    Maintenance,
+    QuietHours,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SuppressionDecision {
+    Deliver,
+    Deduped,
+    Silenced {
+        reason: SuppressionReason,
+    },
+    Defer {
+        until_utc: String,
+        reason: SuppressionReason,
+    },
+}
+
+/// 统一抑制判定门（显式时钟参数化）：
+/// 规则顺序与不变量：去重冷却查重 → 全局维护窗口 → 任务静默时段；
+/// 维护 drop 与静默 drop 不消耗去重冷却，defer 与 deliver 写入去重冷却。
+pub fn evaluate_suppression(
+    maint: &MaintenanceWindow,
+    policy: &TaskPolicy,
+    dedup: &DedupCache,
+    dedup_key: Option<&str>,
+    now_utc: DateTime<Utc>,
+    mono_now: Instant,
+) -> SuppressionDecision {
+    let active_key = (policy.cooldown_secs > 0)
+        .then_some(dedup_key)
+        .flatten();
+    if let Some(key) = active_key {
+        if dedup.is_suppressed_at(key, mono_now) {
+            return SuppressionDecision::Deduped;
+        }
+    }
+
+    if maint.is_active_at(now_utc) {
+        match maint.mode {
+            MaintenanceMode::Drop => {
+                return SuppressionDecision::Silenced {
+                    reason: SuppressionReason::Maintenance,
+                };
+            }
+            MaintenanceMode::Defer => {
+                if let Some(key) = active_key {
+                    dedup.mark_at(key, policy.cooldown_secs, mono_now);
+                }
+                let until_utc = maint
+                    .until
+                    .unwrap_or_else(|| now_utc + chrono::Duration::minutes(10))
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string();
+                return SuppressionDecision::Defer {
+                    until_utc,
+                    reason: SuppressionReason::Maintenance,
+                };
+            }
+            MaintenanceMode::Off => {}
+        }
+    }
+
+    if let Some(qh) = &policy.quiet_hours {
+        match qh.check_at(now_utc) {
+            Some(QuietOutcome::Drop) => {
+                return SuppressionDecision::Silenced {
+                    reason: SuppressionReason::QuietHours,
+                };
+            }
+            Some(QuietOutcome::Defer { until_utc }) => {
+                if let Some(key) = active_key {
+                    dedup.mark_at(key, policy.cooldown_secs, mono_now);
+                }
+                return SuppressionDecision::Defer {
+                    until_utc: until_utc.format("%Y-%m-%d %H:%M:%S").to_string(),
+                    reason: SuppressionReason::QuietHours,
+                };
+            }
+            None => {}
+        }
+    }
+
+    if let Some(key) = active_key {
+        dedup.mark_at(key, policy.cooldown_secs, mono_now);
+    }
+    SuppressionDecision::Deliver
 }
 
 #[cfg(test)]
@@ -311,12 +497,15 @@ mod tests {
         let k_disk = DedupCache::make_key(1, 1, Some("disk"), "t", "b");
         let k_cpu = DedupCache::make_key(1, 1, Some("cpu"), "t", "b");
 
-        assert!(!cache.check_and_mark_at(&k_disk, 60, t0));
-        assert!(cache.check_and_mark_at(&k_disk, 60, t0 + Duration::from_secs(30)));
+        assert!(!cache.is_suppressed_at(&k_disk, t0));
+        cache.mark_at(&k_disk, 60, t0);
+        assert!(cache.is_suppressed_at(&k_disk, t0 + Duration::from_secs(30)));
         // 不同键互不影响
-        assert!(!cache.check_and_mark_at(&k_cpu, 60, t0 + Duration::from_secs(30)));
+        assert!(!cache.is_suppressed_at(&k_cpu, t0 + Duration::from_secs(30)));
+        cache.mark_at(&k_cpu, 60, t0 + Duration::from_secs(30));
         // 过期后重新放行
-        assert!(!cache.check_and_mark_at(&k_disk, 60, t0 + Duration::from_secs(60)));
+        assert!(!cache.is_suppressed_at(&k_disk, t0 + Duration::from_secs(60)));
+        cache.mark_at(&k_disk, 60, t0 + Duration::from_secs(60));
         assert_eq!(cache.prune_expired_at(t0 + Duration::from_secs(121)), 2);
 
         // 未传 dedup_key 时按内容哈希区分
@@ -325,6 +514,104 @@ mod tests {
         let h3 = DedupCache::make_key(1, 1, None, "A", "body2");
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn maintenance_window_parsing_and_expiry_boundary() {
+        assert_eq!(MaintenanceMode::from_input(&json!(" drop ")).unwrap(), MaintenanceMode::Drop);
+        assert!(MaintenanceMode::from_input(&json!("invalid")).is_err());
+        assert_eq!(normalize_maintenance_until(&json!(null)).unwrap(), "");
+        assert_eq!(normalize_maintenance_until(&json!("  ")).unwrap(), "");
+        assert_eq!(
+            normalize_maintenance_until(&json!("2030-01-01T08:00:00+08:00")).unwrap(),
+            "2030-01-01 00:00:00"
+        );
+        assert!(normalize_maintenance_until(&json!("not-a-date")).is_err());
+
+        let until = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+        let maint = MaintenanceWindow::from_stored("defer", "2026-06-01 12:00:00");
+        assert!(maint.is_active_at(until - chrono::Duration::seconds(1)));
+        assert_eq!(
+            maint.remaining_until(until - chrono::Duration::seconds(5)),
+            Some(Duration::from_secs(5))
+        );
+        assert!(!maint.is_active_at(until));
+        assert!(!maint.is_active_at(until + chrono::Duration::seconds(1)));
+        assert_eq!(maint.remaining_until(until), None);
+
+        let open_ended = MaintenanceWindow::from_stored("drop", "");
+        assert!(open_ended.is_active_at(until));
+        assert_eq!(open_ended.remaining_until(until), None);
+
+        let off = MaintenanceWindow::from_stored("off", "2030-01-01 00:00:00");
+        assert!(!off.is_active_at(until));
+    }
+
+    #[test]
+    fn evaluate_suppression_enforces_drop_and_defer_cooldown_invariants() {
+        let now_utc = Utc.with_ymd_and_hms(2026, 1, 1, 18, 0, 0).unwrap(); // 当地 02:00 (+08:00)
+        let t0 = Instant::now();
+        let policy_drop = TaskPolicy::from_input(&json!({
+            "cooldown_secs": 60,
+            "quiet_hours": {"start": "23:00", "end": "07:00", "tz_offset_min": 480, "action": "drop"}
+        }))
+        .unwrap();
+        let policy_defer = TaskPolicy::from_input(&json!({
+            "cooldown_secs": 60,
+            "quiet_hours": {"start": "23:00", "end": "07:00", "tz_offset_min": 480, "action": "defer"}
+        }))
+        .unwrap();
+        let policy_plain = TaskPolicy { cooldown_secs: 60, quiet_hours: None };
+        let maint_drop = MaintenanceWindow::from_stored("drop", "2026-01-01 19:00:00");
+        let maint_defer = MaintenanceWindow::from_stored("defer", "2026-01-01 18:30:00");
+        let maint_off = MaintenanceWindow::default();
+        let dedup = DedupCache::new();
+
+        // 1) 维护 drop 不消耗去重冷却
+        assert_eq!(
+            evaluate_suppression(&maint_drop, &policy_plain, &dedup, Some("k1"), now_utc, t0),
+            SuppressionDecision::Silenced { reason: SuppressionReason::Maintenance }
+        );
+        // 2) 静默 drop 也不消耗去重冷却
+        assert_eq!(
+            evaluate_suppression(&maint_off, &policy_drop, &dedup, Some("k1"), now_utc, t0),
+            SuppressionDecision::Silenced { reason: SuppressionReason::QuietHours }
+        );
+        // 3) 退出 drop 后立即放行，并消耗冷却
+        assert_eq!(
+            evaluate_suppression(&maint_off, &policy_plain, &dedup, Some("k1"), now_utc, t0),
+            SuppressionDecision::Deliver
+        );
+        assert_eq!(
+            evaluate_suppression(&maint_off, &policy_plain, &dedup, Some("k1"), now_utc, t0 + Duration::from_secs(10)),
+            SuppressionDecision::Deduped
+        );
+
+        // 4) 维护 defer 消耗冷却，优先级高于任务静默时段
+        assert_eq!(
+            evaluate_suppression(&maint_defer, &policy_defer, &dedup, Some("k2"), now_utc, t0),
+            SuppressionDecision::Defer {
+                until_utc: "2026-01-01 18:30:00".into(),
+                reason: SuppressionReason::Maintenance,
+            }
+        );
+        assert_eq!(
+            evaluate_suppression(&maint_off, &policy_plain, &dedup, Some("k2"), now_utc, t0 + Duration::from_secs(5)),
+            SuppressionDecision::Deduped
+        );
+
+        // 5) 静默 defer 消耗冷却
+        assert_eq!(
+            evaluate_suppression(&maint_off, &policy_defer, &dedup, Some("k3"), now_utc, t0),
+            SuppressionDecision::Defer {
+                until_utc: "2026-01-01 23:00:00".into(),
+                reason: SuppressionReason::QuietHours,
+            }
+        );
+        assert_eq!(
+            evaluate_suppression(&maint_off, &policy_plain, &dedup, Some("k3"), now_utc, t0 + Duration::from_secs(5)),
+            SuppressionDecision::Deduped
+        );
     }
 
     #[test]

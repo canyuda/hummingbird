@@ -35,20 +35,9 @@ pub fn render_prometheus(state: &AppState) -> String {
                 push_counts = rows.flatten().collect();
             }
         }
-        let queue_retry: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM retry_queue WHERE kind = 'retry'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let queue_deferred: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM retry_queue WHERE kind = 'deferred'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        let q_depth = crate::queue::depth_in_conn(conn);
+        let queue_retry = q_depth.retry;
+        let queue_deferred = q_depth.deferred;
         let mut hb_counts: Vec<(String, i64)> = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
             "SELECT status, COUNT(*) FROM heartbeats WHERE enabled = 1 GROUP BY status ORDER BY status",

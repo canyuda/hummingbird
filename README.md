@@ -16,7 +16,7 @@
 
 ---
 
-蜂鸟是一个自托管的消息推送网关：一个 **4.2 MB**（Windows x64 `v0.3.0` 实测；macOS arm64 基线 3.0 MB）的单文件二进制（Web 管理台已内嵌），常驻内存基线约 **7.5 MB**（目标 `< 16 MB`），在树莓派 3B+（1 GB 内存）这样的小设备上稳跑。脚本、定时任务、监控系统只管调一个 HTTP 接口，模板渲染（`minijinja`）、告警降噪、全局维护模式、失联告警（Heartbeat）、13 渠道分发（含 Markdown / SMTP HTML / Webhook HMAC 签名与自定义头 / 限频 / 主备降级）、代理、队列与日志检索都交给它。
+蜂鸟是一个自托管的消息推送网关：一个 **4.2 MB**（Windows x64 `v0.3.2` 实测；macOS arm64 基线 3.0 MB）的单文件二进制（Web 管理台已内嵌），常驻内存基线约 **7.5 MB**（目标 `< 16 MB`），在树莓派 3B+（1 GB 内存）这样的小设备上稳跑。脚本、定时任务、监控系统只管调一个 HTTP 接口，模板渲染（`minijinja`）、告警降噪、全局维护模式、失联告警（Heartbeat）、13 渠道分发（含 Markdown / SMTP HTML / Webhook HMAC 签名与自定义头 / 限频 / 主备降级）、代理、队列与日志检索都交给它。
 
 ## 📸 界面预览
 
@@ -45,8 +45,8 @@
 | 指标 | 目标 | 实测 |
 |---|---|---|
 | 常态空闲 RSS | < 16 MB | **7.5 MB**（macOS arm64 基线） |
-| 二进制体积（含内嵌前端） | < 20 MB（实务目标 ~7 MB） | **4.24 MB**（Windows x64 `v0.3.0` release） |
-| 单元测试 | — | **78/78** 通过（0 警告） |
+| 二进制体积（含内嵌前端） | < 20 MB（实务目标 ~7 MB） | **4.23 MB**（Windows x64 `v0.3.2` release） |
+| 单元测试 | — | **90/90** 通过（0 警告） |
 | 跨平台 HTTP 集成测试 | — | **`tests/http_e2e.rs` 2/2** 通过（含并发 `503` 护栏） |
 
 ## 📮 支持的渠道（13 种）
@@ -109,7 +109,7 @@ curl -X POST "http://<host>:8080/push/<任务token>?template=告警&dedup_key=di
 任务级配置（管理台任务表单，创建/编辑随时改）：**重试次数**（默认 3，不含首发，0-10）、**重试方式**（同步/异步）、**退避基数**（默认 1000ms，指数退避 1s/2s/4s…）。
 
 - **同步**（默认）：渠道线程内指数退避重试，HTTP 响应包含最终结果与 `retries` 次数。告警场景推荐——调用方拿到真实送达结果。注意最坏单渠道延迟 ≈ 4 × 渠道超时 + 7s 退避，调用方超时别设太短。
-- **异步**：首发失败立即入队（首响 `status: "retrying"`），由**唯一单定时线程**按 `next_retry_at` 准时驱动（同时兼容推送收尾/日志/概览/手动 `POST /api/queue/drain` 触发），终态才写日志（不重复计数）；`retry` 条目滞留超 1 小时过期，静默/限频 `deferred` 条目滞留超 24 小时过期。管理台提供队列页支持查看、取消（`DELETE /api/queue/:id`）与手动触发。
+- **异步**：首发失败立即入队（首响 `status: "retrying"`），由 `queue.rs` single-flight drain 收口并由**唯一单定时线程**按 `next_retry_at` 准时驱动（支持同步 `POST /api/queue/drain` 立即触发并返回 `processed`；全局维护激活期间冻结既有队列条目不发、不误删），终态才写日志（不重复计数）；`retry` 条目滞留超 1 小时过期，静默/限频 `deferred` 条目滞留超 24 小时过期。管理台提供队列页支持查看、取消（`DELETE /api/queue/:id`）与手动触发。
 
 ## 💓 失联告警、可观测与热备份
 
@@ -221,7 +221,8 @@ hummingbird/
 │   ├── src/api_admin.rs     # 管理 API（渠道/模板/任务/队列/日志重发/设置/热备份）
 │   ├── src/channels.rs      # 13 渠道实现 + Markdown 降级 + 脱敏还原
 │   ├── src/delivery.rs      # 锁外投递 + 内存令牌桶限频 + ChannelSender seam
-│   ├── src/push.rs          # 推送编排（降噪/主备降级/重试/队列 drain）
+│   ├── src/push.rs          # 推送编排（统一抑制门/主备降级/同步与异步入队）
+│   ├── src/queue.rs         # 独立投递队列（retry_queue SQL/single-flight drain/维护冻结）
 │   ├── src/push_log.rs      # 推送日志（content_full + 详情/重发来源 + 清理）
 │   ├── src/retry.rs         # 重试策略状态机与过期规则
 │   ├── src/task.rs          # 任务聚合、绑定解析与 token 生命周期
@@ -237,7 +238,7 @@ hummingbird/
 
 ## 📚 更多文档
 
-- [设计文档](docs/自研消息网关设计文档.md)（v0.13）
+- [设计文档](docs/自研消息网关设计文档.md)（v0.14）
 - [部署指南](docs/自研消息网关部署指南.md)
 - [运行时默认与自启动](docs/自研消息网关运行时默认与自启动.md)
 

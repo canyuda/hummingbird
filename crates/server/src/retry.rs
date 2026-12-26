@@ -9,11 +9,6 @@ pub const DEFAULT_JSON: &str = r#"{"enabled":true,"max":3,"mode":"sync","base_ms
 pub const MAX_LIMIT: i64 = 10; // max 边界 0..=10（提案 D5）
 pub const BASE_MIN_MS: i64 = 100; // base_ms 边界（提案 D5）
 pub const BASE_MAX_MS: i64 = 60_000;
-pub const DRAIN_BATCH: usize = 20; // 单次 drain 上限（提案 D7）
-pub const STALE_SECS: i64 = 3600; // 异步重试队列滞留过期窗口：1h（提案 D8）
-pub const DEFERRED_STALE_SECS: i64 = 86_400; // 静默/限频延后条目滞留过期窗口：24h
-pub const KIND_RETRY: &str = "retry";
-pub const KIND_DEFERRED: &str = "deferred";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetryMode {

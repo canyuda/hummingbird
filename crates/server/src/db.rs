@@ -7,6 +7,15 @@ use std::sync::Mutex;
 /// 当前代码支持的最高数据库 schema 版本（PRAGMA user_version）
 const CURRENT_SCHEMA_VERSION: i32 = 2;
 
+/// 判定 SQLite 错误是否为约束冲突（UNIQUE / FOREIGN KEY 等 ConstraintViolation）
+pub fn is_constraint_err(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(err, _)
+            if err.code == rusqlite::ErrorCode::ConstraintViolation
+    )
+}
+
 pub struct Db(Mutex<Connection>);
 
 impl Db {
@@ -108,8 +117,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     token_last_used_at TEXT,
     -- 失败重试配置快照（openspec add-push-retry；默认值由 retry::DEFAULT_JSON 单一来源注入）
     retry_json         TEXT NOT NULL DEFAULT '__RETRY_DEFAULT__',
-    -- 去重冷却与静默时段策略（openspec expand-gateway-capabilities）
-    policy_json        TEXT NOT NULL DEFAULT '{"cooldown_secs":0,"quiet_hours":null}',
+    -- 去重冷却与静默时段策略（openspec expand-gateway-capabilities；默认值由 noise::DEFAULT_POLICY_JSON 单一来源注入）
+    policy_json        TEXT NOT NULL DEFAULT '__POLICY_DEFAULT__',
     created_at         TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at         TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (user_id, name)
@@ -289,7 +298,12 @@ fn apply_schema_and_migrations(conn: &mut Connection) -> Result<(), String> {
     if ver == 0 && !has_table(&tx, "users").map_err(|e| format!("check users table: {e}"))? {
         // 全新空库：一次建齐当前版本全部表与索引，并直接打上 CURRENT_SCHEMA_VERSION
         let default_json = crate::retry::DEFAULT_JSON.replace('\'', "''");
-        tx.execute_batch(&SCHEMA.replace("__RETRY_DEFAULT__", &default_json))
+        let policy_default_json = crate::noise::DEFAULT_POLICY_JSON.replace('\'', "''");
+        tx.execute_batch(
+            &SCHEMA
+                .replace("__RETRY_DEFAULT__", &default_json)
+                .replace("__POLICY_DEFAULT__", &policy_default_json),
+        )
             .map_err(|e| format!("apply base schema: {e}"))?;
         tx.execute_batch(RETRY_QUEUE_DDL)
             .map_err(|e| format!("apply retry_queue schema: {e}"))?;
@@ -343,9 +357,11 @@ fn migrate_v1(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 /// 全程幂等：通过 PRAGMA table_info 与 CREATE TABLE IF NOT EXISTS 兼容中断或半升级库。
 fn migrate_v2(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     if !has_column(tx, "tasks", "policy_json")? {
-        tx.execute_batch(
-            r#"ALTER TABLE tasks ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{"cooldown_secs":0,"quiet_hours":null}'"#,
-        )?;
+        let policy_default = crate::noise::DEFAULT_POLICY_JSON.replace('\'', "''");
+        let ddl = format!(
+            "ALTER TABLE tasks ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{policy_default}'"
+        );
+        tx.execute_batch(&ddl)?;
     }
     if !has_column(tx, "task_bindings", "fallback_channel_ids_json")? {
         tx.execute_batch(
@@ -1040,6 +1056,34 @@ CREATE TABLE IF NOT EXISTS settings (
                 .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(left, 1);
+        });
+    }
+
+    #[test]
+    fn constraint_err_and_fresh_policy_default_match_single_source() {
+        let tmp = TempPath::new("db-constraint-policy");
+        let db = init(tmp.as_str());
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO tasks (user_id, name, token_hash, token_prefix)
+                 VALUES (1, 't-def', 'h-def', 'hb000000')",
+                [],
+            )
+            .unwrap();
+            let policy: String = conn
+                .query_row("SELECT policy_json FROM tasks WHERE name = 't-def'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(policy, crate::noise::DEFAULT_POLICY_JSON);
+
+            let dup_err = conn
+                .execute(
+                    "INSERT INTO tasks (user_id, name, token_hash, token_prefix)
+                     VALUES (1, 't-def', 'h-other', 'hb000001')",
+                    [],
+                )
+                .unwrap_err();
+            assert!(is_constraint_err(&dup_err));
+            assert!(!is_constraint_err(&rusqlite::Error::QueryReturnedNoRows));
         });
     }
 }

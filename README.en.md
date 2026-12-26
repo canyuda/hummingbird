@@ -16,7 +16,7 @@
 
 ---
 
-Hummingbird is a self-hosted notification gateway: a **4.2 MB** (Windows x64 `v0.3.0` measured; macOS arm64 baseline 3.0 MB) single binary (Web console embedded) that idles around **7.5 MB** RSS (budget `< 16 MB`) and runs comfortably on tiny boxes like a Raspberry Pi 3B+ (1 GB). Your scripts, cron jobs and monitors call one HTTP endpoint — `minijinja` templating, alert noise control, global maintenance mode, dead-man's-switch Heartbeats, 13-channel fan-out (with Markdown / SMTP HTML / webhook HMAC signing & custom headers / rate limiting / fallback), proxying, queue management and log search are all handled for you.
+Hummingbird is a self-hosted notification gateway: a **4.2 MB** (Windows x64 `v0.3.2` measured; macOS arm64 baseline 3.0 MB) single binary (Web console embedded) that idles around **7.5 MB** RSS (budget `< 16 MB`) and runs comfortably on tiny boxes like a Raspberry Pi 3B+ (1 GB). Your scripts, cron jobs and monitors call one HTTP endpoint — `minijinja` templating, alert noise control, global maintenance mode, dead-man's-switch Heartbeats, 13-channel fan-out (with Markdown / SMTP HTML / webhook HMAC signing & custom headers / rate limiting / fallback), proxying, queue management and log search are all handled for you.
 
 ## 📸 Screenshots
 
@@ -45,8 +45,8 @@ Hummingbird is a self-hosted notification gateway: a **4.2 MB** (Windows x64 `v0
 | Metric | Target | Measured |
 |---|---|---|
 | Idle RSS | < 16 MB | **7.5 MB** (macOS arm64 baseline) |
-| Binary size (frontend embedded) | < 20 MB (~7 MB practical target) | **4.24 MB** (Windows x64 `v0.3.0` release) |
-| Unit tests | — | **78/78** passed (0 warnings) |
+| Binary size (frontend embedded) | < 20 MB (~7 MB practical target) | **4.23 MB** (Windows x64 `v0.3.2` release) |
+| Unit tests | — | **90/90** passed (0 warnings) |
 | Cross-platform HTTP E2E | — | **`tests/http_e2e.rs` 2/2** passed (incl. `503` concurrency cap) |
 
 ## 📮 Supported Channels (13)
@@ -109,7 +109,7 @@ curl -X POST "http://<host>:8080/push/<task-token>?template=alert&dedup_key=disk
 Configured per task in the web console (task form, editable any time): **retry count** (default 3, excluding the first attempt, 0-10), **mode** (sync/async), and **backoff base** (default 1000ms, exponential 1s/2s/4s…).
 
 - **Sync** (default): exponential-backoff retries inside the channel thread; the HTTP response carries the final outcome and the `retries` count. Recommended for alerts — the caller learns the real delivery result. Worst-case per-channel latency ≈ 4 × channel timeout + 7s backoff, so keep caller timeouts generous.
-- **Async**: a failed first attempt is queued immediately (response `status: "retrying"`) and drained on time by the **single Condvar timer thread** (plus push tail / logs / overview / manual `POST /api/queue/drain` triggers), logging only at terminal state (no double counting). `retry` items expire after 1 hour; quiet-hours/rate-limit `deferred` items expire after 24 hours. Manage entries via the Queue page (`GET /api/queue`, `DELETE /api/queue/:id`, `POST /api/queue/drain`).
+- **Async**: a failed first attempt is queued immediately (response `status: "retrying"`), drained through `queue.rs` single-flight execution by the **single Condvar timer thread** (plus synchronous `POST /api/queue/drain` returning `processed`; active maintenance pauses existing queued items without sending or dropping), logging only at terminal state (no double counting). `retry` items expire after 1 hour; quiet-hours/rate-limit `deferred` items expire after 24 hours. Manage entries via the Queue page (`GET /api/queue`, `DELETE /api/queue/:id`, `POST /api/queue/drain`).
 
 ## 💓 Heartbeats, Observability & Hot Backup
 
@@ -221,7 +221,8 @@ hummingbird/
 │   ├── src/api_admin.rs     # admin APIs (channels/templates/tasks/queue/replay/settings/backup)
 │   ├── src/channels.rs      # 13 channel implementations + Markdown degradation + masking
 │   ├── src/delivery.rs      # lock-free delivery + token-bucket limiter + ChannelSender seam
-│   ├── src/push.rs          # push pipeline (noise / fallback / retry / queue drain)
+│   ├── src/push.rs          # push pipeline (unified suppression gate / fallback / retry enqueue)
+│   ├── src/queue.rs         # delivery queue (retry_queue SQL / single-flight drain / maint freeze)
 │   ├── src/push_log.rs      # push logs (content_full + detail/replay + cleanup)
 │   ├── src/retry.rs         # retry policy state machine & expiry rules
 │   ├── src/task.rs          # task aggregate, binding resolution & token lifecycle
@@ -237,7 +238,7 @@ hummingbird/
 
 ## 📚 Documentation (Chinese)
 
-- [Design document](docs/自研消息网关设计文档.md) (v0.13)
+- [Design document](docs/自研消息网关设计文档.md) (v0.14)
 - [Deployment guide](docs/自研消息网关部署指南.md)
 - [Runtime defaults & autostart](docs/自研消息网关运行时默认与自启动.md)
 

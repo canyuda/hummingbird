@@ -2,10 +2,10 @@
 // 约束：create/update 在单事务内校验全部引用与重试策略，杜绝半成品写入与 UNIQUE/FK panic；
 // token 仅存 SHA-256 哈希；绑定解析收敛为单一入口（多绑定省略模板返回 400）。
 
-use crate::api_auth::{err, Resp};
+pub use crate::api_auth::DomainError as TaskError;
 use crate::auth;
 use crate::channels::MessageFormat;
-use crate::db::Db;
+use crate::db::{self, Db};
 use crate::noise::TaskPolicy;
 use crate::retry::RetryPolicy;
 use rusqlite::{params, Transaction};
@@ -46,25 +46,6 @@ pub struct TaskUpdate<'a> {
     pub bindings: Option<Vec<BindingInput>>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum TaskError {
-    BadRequest(String),
-    Forbidden(String),
-    NotFound(String),
-    Conflict(String),
-}
-
-impl TaskError {
-    pub fn into_resp(self) -> Resp {
-        match self {
-            TaskError::BadRequest(msg) => err(400, &msg),
-            TaskError::Forbidden(msg) => err(403, &msg),
-            TaskError::NotFound(msg) => err(404, &msg),
-            TaskError::Conflict(msg) => err(409, &msg),
-        }
-    }
-}
-
 pub fn parse_bindings_input(arr: &[Value]) -> Vec<BindingInput> {
     arr.iter()
         .map(|b| BindingInput {
@@ -85,13 +66,6 @@ fn parse_channel_ids_json(s: &str) -> Vec<i64> {
     serde_json::from_str::<Value>(s)
         .map(|v| parse_channel_ids_value(&v))
         .unwrap_or_default()
-}
-
-fn is_constraint_err(e: &rusqlite::Error) -> bool {
-    matches!(
-        e,
-        rusqlite::Error::SqliteFailure(err, _) if err.code == rusqlite::ErrorCode::ConstraintViolation
-    )
 }
 
 fn validate_bindings(tx: &Transaction<'_>, bindings: &[BindingInput]) -> Result<(), TaskError> {
@@ -142,7 +116,7 @@ fn insert_bindings(tx: &Transaction<'_>, task_id: i64, bindings: &[BindingInput]
             params![task_id, b.template_id, cids_json, fb_json],
         )
         .map_err(|e| {
-            if is_constraint_err(&e) {
+            if db::is_constraint_err(&e) {
                 TaskError::BadRequest(format!("invalid binding for template {}", b.template_id))
             } else {
                 panic!("insert task_binding: {e}")
@@ -150,13 +124,6 @@ fn insert_bindings(tx: &Transaction<'_>, task_id: i64, bindings: &[BindingInput]
         })?;
     }
     Ok(())
-}
-
-fn issue_token() -> (String, String, String) {
-    let token = auth::gen_task_token();
-    let hash = auth::sha256_hex(&token);
-    let prefix = token.chars().take(8).collect::<String>();
-    (token, hash, prefix)
 }
 
 /// 列出全部任务（始终回传经 RetryPolicy 规范化后的 retry 对象与展开的 bindings）
@@ -218,14 +185,16 @@ pub fn list(db: &Db) -> Vec<Value> {
     })
 }
 
-/// 单事务创建任务与绑定，返回一次性明文 token
-pub fn create(
-    db: &Db,
+/// 在既有事务内校验并创建任务与绑定（供单资源 API 与配置快照原子导入共用）
+pub fn create_in_tx(
+    tx: &Transaction<'_>,
     name: &str,
+    enabled: bool,
     bindings: &[BindingInput],
     retry_opt: Option<&Value>,
     policy_opt: Option<&Value>,
-) -> Result<String, TaskError> {
+) -> Result<(i64, auth::IssuedToken), TaskError> {
+    let name = name.trim();
     if name.is_empty() {
         return Err(TaskError::BadRequest("name required".into()));
     }
@@ -239,29 +208,41 @@ pub fn create(
     };
     let retry_json = retry_policy.to_json_string();
     let policy_json = task_policy.to_json_string();
-    let (token, token_hash, token_prefix) = issue_token();
+    let issued = auth::issue_token();
 
-    db.with_tx(|tx| {
-        validate_bindings(tx, bindings)?;
-        match tx.execute(
-            "INSERT INTO tasks (user_id, name, token_hash, token_prefix, retry_json, policy_json)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5)",
-            params![name, token_hash, token_prefix, retry_json, policy_json],
-        ) {
-            Ok(_) => {}
-            Err(e) if is_constraint_err(&e) => {
-                return Err(TaskError::Conflict("task name already exists".into()));
-            }
-            Err(e) => panic!("insert task: {e}"),
+    validate_bindings(tx, bindings)?;
+    match tx.execute(
+        "INSERT INTO tasks (user_id, name, enabled, token_hash, token_prefix, retry_json, policy_json)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
+        params![name, enabled as i64, issued.hash, issued.prefix, retry_json, policy_json],
+    ) {
+        Ok(_) => {}
+        Err(e) if db::is_constraint_err(&e) => {
+            return Err(TaskError::Conflict("task name already exists".into()));
         }
-        let task_id = tx.last_insert_rowid();
-        insert_bindings(tx, task_id, bindings)?;
-        Ok(token)
+        Err(e) => panic!("insert task: {e}"),
+    }
+    let task_id = tx.last_insert_rowid();
+    insert_bindings(tx, task_id, bindings)?;
+    Ok((task_id, issued))
+}
+
+/// 单事务创建任务与绑定，返回一次性明文 token
+pub fn create(
+    db: &Db,
+    name: &str,
+    bindings: &[BindingInput],
+    retry_opt: Option<&Value>,
+    policy_opt: Option<&Value>,
+) -> Result<String, TaskError> {
+    db.with_tx(|tx| {
+        create_in_tx(tx, name, true, bindings, retry_opt, policy_opt)
+            .map(|(_, issued)| issued.plaintext)
     })
 }
 
-/// 单事务更新任务（先校验 retry、policy 与全部 bindings 引用，避免部分写入或 FK/UNIQUE panic）
-pub fn update(db: &Db, id: i64, patch: TaskUpdate<'_>) -> Result<(), TaskError> {
+/// 在既有事务内更新任务（先校验 retry、policy 与全部 bindings 引用，避免部分写入或 FK/UNIQUE panic）
+pub fn update_in_tx(tx: &Transaction<'_>, id: i64, patch: TaskUpdate<'_>) -> Result<(), TaskError> {
     let retry_json = match patch.retry {
         Some(v) => Some(RetryPolicy::from_input(v).map_err(TaskError::BadRequest)?.to_json_string()),
         None => None,
@@ -271,75 +252,79 @@ pub fn update(db: &Db, id: i64, patch: TaskUpdate<'_>) -> Result<(), TaskError> 
         None => None,
     };
 
-    db.with_tx(|tx| {
-        let exists: i64 = tx
-            .query_row("SELECT COUNT(*) FROM tasks WHERE id = ?1", params![id], |r| r.get(0))
-            .expect("check task exists");
-        if exists == 0 {
-            return Err(TaskError::NotFound("task not found".into()));
+    let exists: i64 = tx
+        .query_row("SELECT COUNT(*) FROM tasks WHERE id = ?1", params![id], |r| r.get(0))
+        .expect("check task exists");
+    if exists == 0 {
+        return Err(TaskError::NotFound("task not found".into()));
+    }
+    if let Some(bindings) = patch.bindings.as_deref() {
+        validate_bindings(tx, bindings)?;
+        let new_tpls: HashSet<i64> = bindings.iter().map(|b| b.template_id).collect();
+        let mut stmt = tx
+            .prepare("SELECT DISTINCT template_id FROM heartbeats WHERE task_id = ?1")
+            .expect("query heartbeat templates");
+        let hb_tpls: Vec<i64> = stmt
+            .query_map(params![id], |r| r.get(0))
+            .expect("map heartbeat templates")
+            .flatten()
+            .collect();
+        if hb_tpls.iter().any(|tid| !new_tpls.contains(tid)) {
+            return Err(TaskError::Conflict(
+                "cannot unbind template still referenced by heartbeats".into(),
+            ));
         }
-        if let Some(bindings) = patch.bindings.as_deref() {
-            validate_bindings(tx, bindings)?;
-            let new_tpls: HashSet<i64> = bindings.iter().map(|b| b.template_id).collect();
-            let mut stmt = tx
-                .prepare("SELECT DISTINCT template_id FROM heartbeats WHERE task_id = ?1")
-                .expect("query heartbeat templates");
-            let hb_tpls: Vec<i64> = stmt
-                .query_map(params![id], |r| r.get(0))
-                .expect("map heartbeat templates")
-                .flatten()
-                .collect();
-            if hb_tpls.iter().any(|tid| !new_tpls.contains(tid)) {
-                return Err(TaskError::Conflict(
-                    "cannot unbind template still referenced by heartbeats".into(),
-                ));
+    }
+    if let Some(name_raw) = patch.name {
+        let name = name_raw.trim();
+        if name.is_empty() {
+            return Err(TaskError::BadRequest("name required".into()));
+        }
+        match tx.execute(
+            "UPDATE tasks SET name = ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![name, id],
+        ) {
+            Ok(_) => {}
+            Err(e) if db::is_constraint_err(&e) => {
+                return Err(TaskError::Conflict("task name already exists".into()));
             }
+            Err(e) => panic!("update task name: {e}"),
         }
-        if let Some(name) = patch.name {
-            if name.is_empty() {
-                return Err(TaskError::BadRequest("name required".into()));
-            }
-            match tx.execute(
-                "UPDATE tasks SET name = ?1, updated_at = datetime('now') WHERE id = ?2",
-                params![name, id],
-            ) {
-                Ok(_) => {}
-                Err(e) if is_constraint_err(&e) => {
-                    return Err(TaskError::Conflict("task name already exists".into()));
-                }
-                Err(e) => panic!("update task name: {e}"),
-            }
-        }
-        if let Some(enabled) = patch.enabled {
-            tx.execute(
-                "UPDATE tasks SET enabled = ?1, updated_at = datetime('now') WHERE id = ?2",
-                params![enabled as i64, id],
-            )
-            .expect("update task enabled");
-        }
-        if let Some(ref rj) = retry_json {
-            tx.execute(
-                "UPDATE tasks SET retry_json = ?1, updated_at = datetime('now') WHERE id = ?2",
-                params![rj, id],
-            )
-            .expect("update task retry");
-        }
-        if let Some(ref pj) = policy_json {
-            tx.execute(
-                "UPDATE tasks SET policy_json = ?1, updated_at = datetime('now') WHERE id = ?2",
-                params![pj, id],
-            )
-            .expect("update task policy");
-        }
-        if let Some(bindings) = patch.bindings.as_deref() {
-            tx.execute("DELETE FROM task_bindings WHERE task_id = ?1", params![id])
-                .expect("delete old bindings");
-            insert_bindings(tx, id, bindings)?;
-            tx.execute("UPDATE tasks SET updated_at = datetime('now') WHERE id = ?1", params![id])
-                .expect("touch task updated_at");
-        }
-        Ok(())
-    })
+    }
+    if let Some(enabled) = patch.enabled {
+        tx.execute(
+            "UPDATE tasks SET enabled = ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![enabled as i64, id],
+        )
+        .expect("update task enabled");
+    }
+    if let Some(ref rj) = retry_json {
+        tx.execute(
+            "UPDATE tasks SET retry_json = ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![rj, id],
+        )
+        .expect("update task retry");
+    }
+    if let Some(ref pj) = policy_json {
+        tx.execute(
+            "UPDATE tasks SET policy_json = ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![pj, id],
+        )
+        .expect("update task policy");
+    }
+    if let Some(bindings) = patch.bindings.as_deref() {
+        tx.execute("DELETE FROM task_bindings WHERE task_id = ?1", params![id])
+            .expect("delete old bindings");
+        insert_bindings(tx, id, bindings)?;
+        tx.execute("UPDATE tasks SET updated_at = datetime('now') WHERE id = ?1", params![id])
+            .expect("touch task updated_at");
+    }
+    Ok(())
+}
+
+/// 单事务更新任务
+pub fn update(db: &Db, id: i64, patch: TaskUpdate<'_>) -> Result<(), TaskError> {
+    db.with_tx(|tx| update_in_tx(tx, id, patch))
 }
 
 pub fn delete(db: &Db, id: i64) {
@@ -354,18 +339,18 @@ pub fn delete(db: &Db, id: i64) {
 
 /// token 重生成：旧 token 立即失效（hash 被覆盖）
 pub fn regenerate_token(db: &Db, id: i64) -> Result<String, TaskError> {
-    let (token, hash, prefix) = issue_token();
+    let issued = auth::issue_token();
     db.with_conn(|conn| {
         let n = conn
             .execute(
                 "UPDATE tasks SET token_hash = ?1, token_prefix = ?2, updated_at = datetime('now') WHERE id = ?3",
-                params![hash, prefix, id],
+                params![issued.hash, issued.prefix, id],
             )
             .expect("regenerate token");
         if n == 0 {
             Err(TaskError::NotFound("task not found".into()))
         } else {
-            Ok(token)
+            Ok(issued.plaintext)
         }
     })
 }

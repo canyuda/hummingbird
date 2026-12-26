@@ -556,7 +556,9 @@ fn full_gateway_http_e2e() {
     assert_eq!(q["total"], 1);
     let qid = q["items"][0]["id"].as_i64().unwrap();
     assert_eq!(cli.json_req("DELETE", &format!("/api/queue/{qid}"), true, None).0, 200);
-    assert_eq!(cli.json_req("POST", "/api/queue/drain", true, None).0, 200);
+    let (drain_st, drain_body) = cli.json_req("POST", "/api/queue/drain", true, None);
+    assert_eq!(drain_st, 200);
+    assert!(drain_body["processed"].is_number());
 
     // Sync retry flaky2
     let tok_sync = cli
@@ -819,6 +821,10 @@ fn full_gateway_http_e2e() {
         cli.json_req("PUT", "/api/settings", true, Some(json!({"maintenance_mode": "drop"}))).0,
         200
     );
+    assert_eq!(
+        cli.json_req("GET", "/api/settings", false, None).1["maintenance_active"],
+        true
+    );
     let (_, md, _, _) = cli.req(
         "POST",
         &format!("/push/{tok_sig}?template=alert"),
@@ -848,6 +854,10 @@ fn full_gateway_http_e2e() {
     assert_eq!(
         cli.json_req("PUT", "/api/settings", true, Some(json!({"maintenance_mode": "off", "maintenance_until": ""}))).0,
         200
+    );
+    assert_eq!(
+        cli.json_req("GET", "/api/settings", false, None).1["maintenance_active"],
+        false
     );
     let maint_wait = Instant::now();
     loop {

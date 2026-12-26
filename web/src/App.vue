@@ -17,6 +17,7 @@ const settings = reactive({
   site_title: '', site_slogan: '', site_icon: '', theme_color: '',
   log_retention_days: '90', maintenance_mode: 'off', maintenance_until: '',
 })
+const maintState = reactive({ active: false, mode: 'off', until: '' })
 
 const overview = ref({})
 const channels = ref([])
@@ -28,12 +29,7 @@ const logs = ref([])
 const logTotal = ref(0)
 const logFilter = reactive({ status: '', task: '', channel: '', q: '', page: 1 })
 
-const isMaintenanceActive = computed(() => {
-  if (!settings.maintenance_mode || settings.maintenance_mode === 'off') return false
-  if (!settings.maintenance_until) return true
-  const untilMs = Date.parse(settings.maintenance_until.replace(' ', 'T') + 'Z')
-  return Number.isNaN(untilMs) ? true : untilMs > Date.now()
-})
+const isMaintenanceActive = computed(() => maintState.active)
 const disableMaintenance = async () => {
   try {
     await api('PUT', '/api/settings', { maintenance_mode: 'off', maintenance_until: '' })
@@ -112,6 +108,9 @@ const loadLogs = () => {
 const loadSettings = async () => {
   const r = await api('GET', '/api/settings')
   Object.assign(settings, r.settings)
+  maintState.active = Boolean(r.maintenance_active)
+  maintState.mode = r.settings?.maintenance_mode || 'off'
+  maintState.until = r.settings?.maintenance_until || ''
   document.title = settings.site_title || '蜂鸟'
   document.documentElement.style.setProperty('--theme', settings.theme_color || '#10b981')
 }
@@ -135,10 +134,11 @@ const loadAll = async () => {
 }
 const switchTab = async (t) => {
   tab.value = t
-  if (t === 'overview') await loadOverview()
+  if (t === 'overview') await Promise.all([loadOverview(), loadSettings()])
   if (t === 'queue') await loadQueue()
   if (t === 'heartbeats') await loadHeartbeats()
   if (t === 'logs') await loadLogs()
+  if (t === 'settings') await loadSettings()
 }
 
 onMounted(async () => {
@@ -186,7 +186,7 @@ onMounted(async () => {
     <main class="main">
       <div v-if="isMaintenanceActive" class="maint-banner">
         <span>
-          ⚠️ 当前处于全局维护模式（<strong>{{ settings.maintenance_mode === 'drop' ? '丢弃推送 drop' : '延后投递 defer' }}</strong>）<span v-if="settings.maintenance_until">，预计至 {{ settings.maintenance_until }} UTC</span>
+          ⚠️ 当前处于全局维护模式（<strong>{{ maintState.mode === 'drop' ? '丢弃推送 drop' : '延后投递 defer' }}</strong>）<span v-if="maintState.until">，预计至 {{ maintState.until }} UTC</span>
         </span>
         <button class="ghost" style="background:#fff;border-color:#f59e0b;color:#92400e;padding:4px 12px" @click="disableMaintenance">关闭维护模式</button>
       </div>
