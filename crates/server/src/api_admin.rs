@@ -1924,6 +1924,19 @@ mod tests {
     }
 
     #[test]
+    fn templates_preview_types_numeric_string_defaults() {
+        // 默认值 "0" 经渲染入口转为数字 0，{% if bad > 0 %} 不再因"字符串恒大于数字"而为真
+        let (code, body, _) = templates_preview(&mk_ctx(json!({
+            "title_tpl": "告警{% if bad > 0 %} · {{ bad }} 个异常{% endif %}",
+            "body_tpl": "{% if bad > 0 %}**⚠️ 请关注异常服务**{% endif %}",
+            "variables": [{"key": "bad", "default": "0"}]
+        })));
+        assert_eq!(code, 200);
+        assert_eq!(body["title"], "告警");
+        assert_eq!(body["body"], "");
+    }
+
+    #[test]
     fn settings_export_masks_by_default_and_import_is_atomic() {
         let (_tmp, src) = test_state(Arc::new(FakeChannelSender::with_script(vec![])));
         assert_eq!(

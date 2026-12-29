@@ -36,10 +36,6 @@ const hydrate = (t) => {
     return
   }
   const vars = Array.isArray(t.variables) ? t.variables.map((v) => ({ ...v })) : []
-  const defaults = {}
-  for (const v of vars) {
-    if (v.key) defaults[v.key] = v.default ?? ''
-  }
   Object.assign(form, {
     id: t.id,
     name: t.name || '',
@@ -47,7 +43,7 @@ const hydrate = (t) => {
     title_tpl: t.title_tpl || '',
     body_tpl: t.body_tpl || '',
     variables: vars,
-    sampleJson: JSON.stringify(defaults, null, 2),
+    sampleJson: '{}',
   })
 }
 

@@ -43,18 +43,40 @@ pub fn render(template: &str, vars: &Value) -> String {
     }
 }
 
-/// 从模板 variables_json（[{key,desc,default}]）提取默认值映射表（保留非 null JSON 值）
+/// 从模板 variables_json（[{key,desc,default}]）提取默认值映射表（保留非 null JSON 值）。
+/// 管理台默认值控件是纯文本输入，"0"/"false" 入库为字符串；而 minijinja 2 按类型全序比较
+/// （任意字符串恒大于任意数字、非空字符串恒为真），故恰为 JSON 数字/布尔字面量的字符串默认值
+/// 在此转为真实类型（见 typed_scalar），其余字符串原样保留。
 pub fn extract_defaults(vars_json: &str) -> Map<String, Value> {
     let arr: Vec<Value> = serde_json::from_str(vars_json).unwrap_or_default();
     let mut out = Map::new();
     for v in arr {
-        if let Some(key) = v["key"].as_str() {
-            if let Some(default) = v.get("default").filter(|d| !d.is_null()) {
-                out.insert(key.to_string(), default.clone());
+        let Value::Object(mut item) = v else {
+            continue;
+        };
+        if let Some(Value::String(key)) = item.remove("key") {
+            if let Some(default) = item.remove("default").filter(|d| !d.is_null()) {
+                out.insert(key, typed_scalar(default));
             }
         }
     }
     out
+}
+
+/// 字符串默认值恰为 JSON 数字/布尔字面量且 to_string 精确回环时转为真实类型，否则原样返回
+/// （"007"、"1e3"、"+1"、" 0"、"null" 等均保持字符串；serde_json 解析出的数字恒为有限值）
+fn typed_scalar(default: Value) -> Value {
+    let Value::String(s) = &default else {
+        return default;
+    };
+    match serde_json::from_str::<Value>(s) {
+        Ok(parsed @ (Value::Bool(_) | Value::Number(_)))
+            if serde_json::to_string(&parsed).is_ok_and(|t| t == *s) =>
+        {
+            parsed
+        }
+        _ => default,
+    }
 }
 
 /// 变量合并：模板默认值 < 调用方变量（完整保留 JSON 类型）
@@ -159,6 +181,59 @@ mod tests {
         assert_eq!(map.get("host"), Some(&json!("pi")));
         assert_eq!(map.get("n"), Some(&json!(5)));
         assert!(!map.contains_key("empty"));
+    }
+
+    #[test]
+    fn numeric_string_default_compares_as_number() {
+        // 管理台默认值是纯文本输入，"0"/"false" 入库为字符串；minijinja 2 按类型全序比较
+        // （任意字符串恒大于任意数字、非空字符串恒为真），修复前下方标题渲染为"服务 · 0 个异常"。
+        let defs = r#"[{"key":"bad","default":"0"},{"key":"warn","default":"false"},
+                        {"key":"code","default":"007"},{"key":"note","default":"null"},{"key":"pad","default":" 0"}]"#;
+        let msg = render_message_with_format(
+            "服务{% if bad > 0 %} · {{ bad }} 个异常{% endif %}",
+            "{% if warn %}告警{% endif %}|{{ warn }}|{{ code }}|{{ note }}|{{ pad }}",
+            defs,
+            &json!({}),
+            MessageFormat::Text,
+        )
+        .unwrap();
+        assert_eq!(msg.title, "服务");
+        assert_eq!(msg.body, "|False|007|null| 0");
+
+        // 调用方变量不做类型转换：传字符串 "3" 仍是字符串
+        let msg = render_message_with_format(
+            r#"{% if bad == "3" %}str{% endif %}"#,
+            "",
+            defs,
+            &json!({"bad": "3"}),
+            MessageFormat::Text,
+        )
+        .unwrap();
+        assert_eq!(msg.title, "str");
+
+        // 文档示例核验：边缘写法迁移为 {% if bad == 0 %}；调用方传字符串数字用 |int
+        let msg = render_message_with_format(
+            "{% if bad == 0 %}zero{% endif %}|{% if n|int > 0 %}pos{% endif %}",
+            "",
+            defs,
+            &json!({"n": "3"}),
+            MessageFormat::Text,
+        )
+        .unwrap();
+        assert_eq!(msg.title, "zero|pos");
+
+        // 转型表：恰好是 JSON 数字/布尔字面量（to_string 回环相等）才转型，其余保持字符串
+        let map = extract_defaults(
+            r#"[{"key":"a","default":"1.5"},{"key":"b","default":"1.0"},
+            {"key":"c","default":"true"},{"key":"d","default":"1e3"},{"key":"e","default":"+1"},{"key":"f","default":"-0"}]"#,
+        );
+        assert_eq!(map.get("a"), Some(&json!(1.5)));
+        assert_eq!(map.get("b"), Some(&json!(1.0)));
+        assert_eq!(map.get("c"), Some(&json!(true)));
+        assert_eq!(map.get("d"), Some(&json!("1e3")));
+        assert_eq!(map.get("e"), Some(&json!("+1")));
+        assert_eq!(map.get("f"), Some(&json!("-0")));
+        assert_eq!(render("{{ b }}", &Value::Object(map)), "1.0");
     }
 
     #[test]

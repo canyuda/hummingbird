@@ -72,11 +72,7 @@ const selectRow = async (item) => {
   if (props.tab === 'templates') {
     tplRendering.value = true
     renderedTpl.value = null
-    const sample = {}
-    for (const v of item.variables || []) {
-      if (v.key) sample[v.key] = v.default ?? ''
-    }
-    renderedTpl.value = await act.renderTemplateSample(item, sample)
+    renderedTpl.value = await act.renderTemplateSample(item, {})
     tplRendering.value = false
   } else if (props.tab === 'logs') {
     logDetailObj.value = null

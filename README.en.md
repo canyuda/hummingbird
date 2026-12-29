@@ -16,7 +16,7 @@
 
 ---
 
-Hummingbird is a self-hosted notification gateway: a **4.4 MB** (Windows x64 `v0.4.0` measured, with 4 embedded console themes and local fonts; macOS arm64 baseline 3.0 MB) single binary that idles around **7.5–10 MB** RSS (budget `< 16 MB`) and runs comfortably on tiny boxes like a Raspberry Pi 3B+ (1 GB). Your scripts, cron jobs and monitors call one HTTP endpoint — `minijinja` templating, alert noise control, global maintenance mode, dead-man's-switch Heartbeats, 13-channel fan-out (with Markdown / SMTP HTML / webhook HMAC signing & custom headers / rate limiting / fallback), proxying, queue management and log search are all handled for you.
+Hummingbird is a self-hosted notification gateway: a **4.4 MB** (Windows x64 `v0.4.1` measured, with 4 embedded console themes and local fonts; macOS arm64 baseline 3.0 MB) single binary that idles around **7–10 MB** RSS (budget `< 16 MB`) and runs comfortably on tiny boxes like a Raspberry Pi 3B+ (1 GB). Your scripts, cron jobs and monitors call one HTTP endpoint — `minijinja` templating, alert noise control, global maintenance mode, dead-man's-switch Heartbeats, 13-channel fan-out (with Markdown / SMTP HTML / webhook HMAC signing & custom headers / rate limiting / fallback), proxying, queue management and log search are all handled for you.
 
 ## 📸 Screenshots (4 Built-in Switchable Themes)
 
@@ -50,8 +50,8 @@ The Web console ships with **4 distinct layout and interaction themes**. Click a
 
 | Metric | Target | Measured |
 |---|---|---|
-| Idle RSS | < 16 MB | **7.5 MB** (macOS arm64 baseline) / **8.2–10.4 MB** (Windows x64 `v0.4.0`) |
-| Binary size (frontend embedded) | < 20 MB (~7 MB practical target) | **4.38 MB** (4,596,736 bytes, Windows x64 `v0.4.0` release) |
+| Idle RSS | < 16 MB | **7.5 MB** (macOS arm64 baseline) / **7 MB** (Windows x64 `v0.4.1`, idle with no traffic) / **8.2–10.4 MB** (Windows x64 `v0.4.0`, console tour) |
+| Binary size (frontend embedded) | < 20 MB (~7 MB practical target) | **4.39 MB** (4,598,784 bytes, Windows x64 `v0.4.1` release) |
 | Unit tests | — | **99/99** passed (0 warnings) |
 | Cross-platform HTTP E2E | — | **`tests/http_e2e.rs` 2/2** passed (incl. `503` concurrency cap) |
 
@@ -109,6 +109,8 @@ curl -X POST "http://<host>:8080/push/<task-token>?template=alert&dedup_key=disk
 > **v0.12 BREAKING changes**:
 > 1. Template rendering uses `minijinja` (no filesystem loader). `{{host}}` and missing-key-as-empty stay compatible, while numbers and booleans render with full JSON types (`True`/`False` per Jinja2).
 > 2. Session-guarded non-GET/HEAD `/api/*` admin endpoints require a non-empty `X-Requested-With` header (403 otherwise). External `/api/push`, `/push/*`, `/hb/*`, `/api/health`, `/metrics`, login and logout are unaffected.
+>
+> **Template default value types**: when a template default is exactly a JSON number or boolean literal (`0`, `1.5`, `true`), it is rendered with that real type so comparisons behave as expected (`{% if bad > 0 %}` is false with default `0`, and interpolated booleans render as `True`/`False` per Jinja2); anything else (`"007"`, `"1e3"`, …) stays a string. minijinja 2 orders values of different types by type rather than by numeric value, so use `|int` in the template when callers pass numbers as strings (including `GET /push/<token>?k=v` query parameters); edge patterns `{% if x == "0" %}` and `{% if flag == "true" %}` must become `{% if x == 0 %}` and `{% if flag %}`.
 
 ## 🔁 Automatic Retry on Push Failure
 
@@ -244,7 +246,7 @@ hummingbird/
 
 ## 📚 Documentation (Chinese)
 
-- [Design document](docs/自研消息网关设计文档.md) (v0.15)
+- [Design document](docs/自研消息网关设计文档.md) (v0.16)
 - [Deployment guide](docs/自研消息网关部署指南.md)
 - [Runtime defaults & autostart](docs/自研消息网关运行时默认与自启动.md)
 

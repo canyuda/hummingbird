@@ -52,3 +52,17 @@
 
 - **WHEN** 心跳绑定包含 `{{ at }}` 占位符的模板并先后触发失联告警与恢复通知
 - **THEN** 两次出站渲染文本中的 `{{ at }}` 均被替换为对应事件的 UTC `YYYY-MM-DD HH:MM:SS` 时间字符串而非空值
+
+### Requirement: 失联告警列表返回服务端超期秒数
+
+`GET /api/heartbeats` SHALL 在记录 `status = "down"` 时返回基于服务端当前 UTC 计算的非负整数 `overdue_secs`（超出 `COALESCE(last_ping_at, created_at) + interval_secs + grace_secs` 的秒数），在 `up` 或 `pending` 状态时返回 `null`。
+
+#### Scenario: 失联状态返回服务端超期秒数
+
+- **WHEN** 某心跳处于 `down` 状态且已超过 `interval_secs + grace_secs` 窗口 120 秒，管理员调用 `GET /api/heartbeats`
+- **THEN** 该条记录返回非负整数 `overdue_secs`（约 `120`），无需客户端依赖本地时钟推算
+
+#### Scenario: 正常与等待状态返回空超期秒数
+
+- **WHEN** 心跳处于 `up` 或 `pending` 状态，管理员调用 `GET /api/heartbeats`
+- **THEN** 该条记录返回 `overdue_secs: null`
