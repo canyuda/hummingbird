@@ -139,7 +139,8 @@ const CHANNEL_SPECS: &[ChannelSpec] = &[
         name: "feishu_bot",
         secret_keys: &["secret"],
         url_query_keys: &["webhook"],
-        mask_final_path_segment: false,
+        // 飞书凭据在末段路径 /hook/<token>，与 discord/slack 同样须打码
+        mask_final_path_segment: true,
         mask_sensitive_headers: false,
         dispatch: ChannelDispatch::Http(feishu_bot),
     },
@@ -1332,6 +1333,22 @@ mod tests {
             let restored = restore_masked_config(ctype, &masked, &orig);
             assert_eq!(restored, orig, "{ctype} round-trip restore failed");
         }
+    }
+
+    #[test]
+    fn feishu_webhook_path_token_is_masked_and_restored() {
+        // 飞书机器人凭据在 webhook 末段路径（/hook/<token>），无查询串时也必须打码
+        let orig = json!({"webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/0cbf7cb7-ebfc", "secret": "fs-sec"});
+        let masked = mask_config("feishu_bot", &orig);
+        assert_eq!(masked["webhook"], "https://open.feishu.cn/open-apis/bot/v2/hook/***");
+        assert_eq!(masked["secret"], "***");
+        assert_eq!(restore_masked_config("feishu_bot", &masked, &orig), orig);
+
+        // 带查询串：末段令牌与查询串同时打码，还原后回到原值
+        let orig_q = json!({"webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/abc?k=1"});
+        let masked_q = mask_config("feishu_bot", &orig_q);
+        assert_eq!(masked_q["webhook"], "https://open.feishu.cn/open-apis/bot/v2/hook/***?***");
+        assert_eq!(restore_masked_config("feishu_bot", &masked_q, &orig_q), orig_q);
     }
 
     #[test]

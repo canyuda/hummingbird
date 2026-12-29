@@ -1,0 +1,251 @@
+/* 主题 C · 瑞士极简画册与命令台（Swiss Editorial & ⌘K）—— 档案棉纸日光排印 */
+
+[data-hb-theme="editorial"] {
+  --hb-font-sans: "Figtree", system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --hb-bg: #fcfcfa;
+  --hb-surface: #ffffff;
+  --hb-surface-alt: #f3f3ee;
+  --hb-input-bg: #ffffff;
+  --hb-code-bg: #f1f1ec;
+  --hb-hover: #f3f3ee;
+  --hb-border: #ddddd4;
+  --hb-border-strong: #b4b4aa;
+  --hb-ink: #111214;
+  --hb-muted: #525760;
+  --hb-ok: #14532d;
+  --hb-warn: #854d0e;
+  --hb-warn-ink: #5c3409;
+  --hb-danger: #991b1b;
+  --hb-accent-text: var(--hb-accent);
+  --hb-radius: 4px;
+  --hb-control-h: 36px;
+  --hb-toast-bg: #111214;
+  --hb-toast-fg: #fcfcfa;
+  background: var(--hb-bg);
+  color: var(--hb-ink);
+}
+
+[data-hb-theme="editorial"] .ed-head {
+  background: var(--hb-bg);
+  border-bottom: 1px solid var(--hb-border);
+  position: sticky;
+  top: 0;
+  z-index: 25;
+}
+
+[data-hb-theme="editorial"] .ed-head-inner {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 11px 28px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+[data-hb-theme="editorial"] .ed-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  font-size: 15px;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  color: var(--hb-ink);
+}
+
+[data-hb-theme="editorial"] .ed-nav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
+}
+
+[data-hb-theme="editorial"] .ed-nav-link {
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 6px 10px;
+  font-size: 13px;
+  color: var(--hb-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+[data-hb-theme="editorial"] .ed-nav-link:hover {
+  color: var(--hb-ink);
+}
+
+[data-hb-theme="editorial"] .ed-nav-link.active {
+  color: var(--hb-ink);
+  font-weight: 700;
+  border-bottom-color: var(--hb-accent);
+}
+
+[data-hb-theme="editorial"] .ed-kbd-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 4px;
+  border: 1px solid var(--hb-border-strong);
+  background: var(--hb-surface);
+  color: var(--hb-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+[data-hb-theme="editorial"] .ed-kbd {
+  font-family: var(--hb-font-mono);
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--hb-surface-alt);
+  border: 1px solid var(--hb-border);
+  color: var(--hb-ink);
+}
+
+[data-hb-theme="editorial"] .ed-container {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 26px 28px 50px;
+}
+
+[data-hb-theme="editorial"] .ed-masthead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 14px;
+  padding-bottom: 16px;
+  margin-bottom: 20px;
+  border-bottom: 1px solid var(--hb-ink);
+}
+
+[data-hb-theme="editorial"] .ed-masthead h1 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+}
+
+[data-hb-theme="editorial"] .ed-kicker {
+  font-family: var(--hb-font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--hb-muted);
+  margin-bottom: 4px;
+  display: block;
+}
+
+[data-hb-theme="editorial"] .ed-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(136px, 1fr));
+  border-top: 1px solid var(--hb-border);
+  border-bottom: 1px solid var(--hb-border);
+  margin-bottom: 22px;
+}
+
+[data-hb-theme="editorial"] .ed-kpi {
+  padding: 14px 12px;
+  border-right: 1px solid var(--hb-border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+[data-hb-theme="editorial"] .ed-kpi:last-child {
+  border-right: none;
+}
+
+[data-hb-theme="editorial"] .ed-kpi span {
+  font-size: 12px;
+  color: var(--hb-muted);
+}
+
+[data-hb-theme="editorial"] .ed-kpi b {
+  font-size: 24px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+[data-hb-theme="editorial"] .ed-sheet {
+  border: 1px solid var(--hb-border);
+  background: var(--hb-surface);
+  padding: 20px;
+  border-radius: 4px;
+}
+
+/* ⌘K 命令面板 */
+[data-hb-theme="editorial"] .ed-cmdk-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 75;
+  background: rgba(17, 18, 20, 0.42);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 88px 16px 20px;
+}
+
+[data-hb-theme="editorial"] .ed-cmdk {
+  width: min(560px, 100%);
+  border-radius: 6px;
+  border: 1px solid var(--hb-ink);
+  background: var(--hb-surface);
+  box-shadow: 0 28px 64px rgba(0, 0, 0, 0.22);
+  overflow: hidden;
+}
+
+[data-hb-theme="editorial"] .ed-cmdk-input {
+  width: 100%;
+  border: none;
+  border-bottom: 1px solid var(--hb-border);
+  padding: 14px 16px;
+  font-size: 14.5px;
+  outline: none;
+  background: var(--hb-surface);
+}
+
+[data-hb-theme="editorial"] .ed-cmdk-list {
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 6px;
+}
+
+[data-hb-theme="editorial"] .ed-cmdk-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 9px 11px;
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  font-size: 13.5px;
+}
+
+[data-hb-theme="editorial"] .ed-cmdk-item:hover,
+[data-hb-theme="editorial"] .ed-cmdk-item.active {
+  background: var(--hb-accent);
+  color: var(--hb-accent-fg);
+}
+
+@media (max-width: 760px) {
+  [data-hb-theme="editorial"] .ed-head-inner {
+    padding: 10px 14px;
+    flex-wrap: wrap;
+  }
+  [data-hb-theme="editorial"] .ed-container {
+    padding: 18px 14px 40px;
+  }
+}

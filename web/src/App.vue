@@ -1,21 +1,37 @@
-<!-- 蜂鸟管理台：外壳、会话/CSRF 请求封装与页面切换（纯 JS Vue3，无 router/pinia） -->
+<!-- 蜂鸟管理台根外壳：首屏预涂、并行拉取 /api/site 与 /api/auth/me、会话/CSRF 封装、四主题调度与失败回滚 -->
 <script setup>
-import { ref, reactive, computed, onMounted } from 'vue'
-import OverviewTab from './components/OverviewTab.vue'
-import ChannelsTab from './components/ChannelsTab.vue'
-import TemplatesTab from './components/TemplatesTab.vue'
-import TasksTab from './components/TasksTab.vue'
-import HeartbeatsTab from './components/HeartbeatsTab.vue'
-import QueueTab from './components/QueueTab.vue'
-import LogsTab from './components/LogsTab.vue'
-import SettingsTab from './components/SettingsTab.vue'
+import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
+import HbIcon from './components/HbIcon.vue'
+import TokenRevealModal from './components/forms/TokenRevealModal.vue'
+import StudioShell from './shells/StudioShell.vue'
+import HardwareShell from './shells/HardwareShell.vue'
+import EditorialShell from './shells/EditorialShell.vue'
+import MatrixShell from './shells/MatrixShell.vue'
+import {
+  DEFAULT_UI_THEME,
+  THEME_ACCENTS,
+  normalizeThemeId,
+  normalizeHexColor,
+  applyThemeToDom,
+  saveThemeCache,
+  readThemeCache,
+} from './shared/constants'
 
+const cached = readThemeCache()
 const me = ref(undefined)
 const tab = ref('overview')
 const toast = ref('')
+let toastTimer = null
+
 const settings = reactive({
-  site_title: '', site_slogan: '', site_icon: '', theme_color: '',
-  log_retention_days: '90', maintenance_mode: 'off', maintenance_until: '',
+  site_title: '蜂鸟 Hummingbird',
+  site_slogan: '轻量多渠道消息推送网关',
+  site_icon: '',
+  theme_color: cached.themeColor,
+  ui_theme: cached.themeId,
+  log_retention_days: '90',
+  maintenance_mode: 'off',
+  maintenance_until: '',
 })
 const maintState = reactive({ active: false, mode: 'off', until: '' })
 
@@ -25,24 +41,33 @@ const templates = ref([])
 const tasks = ref([])
 const heartbeats = ref([])
 const queue = ref([])
+const queuePaused = ref(false)
 const logs = ref([])
 const logTotal = ref(0)
+const logOkCount = ref(0)
+const logAvgCostMs = ref(0)
 const logFilter = reactive({ status: '', task: '', channel: '', q: '', page: 1 })
 
-const isMaintenanceActive = computed(() => maintState.active)
-const disableMaintenance = async () => {
-  try {
-    await api('PUT', '/api/settings', { maintenance_mode: 'off', maintenance_until: '' })
-    await Promise.all([loadSettings(), loadQueue(), loadOverview()])
-    notify('维护模式已关闭，延后队列正在唤醒投递')
-  } catch (e) { notify('关闭失败：' + e.message) }
-}
-
+const issuedSecret = ref(null)
 const confirmState = reactive({ show: false, title: '', message: '', onOk: null })
-const notify = (msg) => { toast.value = msg; setTimeout(() => (toast.value = ''), 2800) }
+
+const notify = (msg) => {
+  toast.value = msg
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => { toast.value = '' }, 3200)
+}
 const askConfirm = (title, message, onOk) => Object.assign(confirmState, { show: true, title, message, onOk })
-const runConfirm = async () => { const f = confirmState.onOk; confirmState.show = false; await f?.() }
-const onKeydown = (e) => { if (e.key === 'Escape') confirmState.show = false }
+const runConfirm = async () => {
+  const f = confirmState.onOk
+  confirmState.show = false
+  await f?.()
+}
+const onGlobalKeydown = (e) => {
+  if (e.key === 'Escape') {
+    if (confirmState.show) confirmState.show = false
+    else if (issuedSecret.value) issuedSecret.value = null
+  }
+}
 
 /* 统一 API 封装：所有请求默认携带 X-Requested-With 以通过服务端 CSRF 校验 */
 const api = async (method, path, body) => {
@@ -58,41 +83,83 @@ const api = async (method, path, body) => {
   const data = await r.json().catch(() => ({}))
   if (r.status === 401 && me.value) me.value = null
   if (!r.ok && data.error) throw new Error(data.error)
+  if (!r.ok) throw new Error(`HTTP ${r.status}`)
   return data
 }
 
-const loginForm = reactive({ username: 'admin', password: '' })
-const pwForm = reactive({ old_password: '', new_password: '' })
-const showForceChange = ref(false)
-
-const doLogin = async () => {
-  try {
-    const r = await api('POST', '/api/auth/login', { ...loginForm })
-    me.value = { username: r.username, must_change_password: r.must_change_password }
-    showForceChange.value = r.must_change_password
-    if (!r.must_change_password) await loadAll()
-  } catch (e) { notify('登录失败：' + e.message) }
-}
-const doChangePw = async () => {
-  try {
-    await api('PUT', '/api/auth/password', { ...pwForm })
-    me.value.must_change_password = false
-    showForceChange.value = false
-    notify('密码已修改')
-    await loadAll()
-  } catch (e) { notify('修改失败：' + e.message) }
-}
-const doLogout = async () => {
-  await api('POST', '/api/auth/logout')
-  me.value = null
+const syncDomTheme = (themeId, themeColor) => {
+  const applied = applyThemeToDom(themeId, themeColor)
+  saveThemeCache(applied.themeId, applied.themeColor)
+  return applied
 }
 
-const loadOverview = () => api('GET', '/api/overview').then((r) => (overview.value = r))
-const loadChannels = () => api('GET', '/api/channels').then((r) => (channels.value = r.channels))
-const loadTemplates = () => api('GET', '/api/templates').then((r) => (templates.value = r.templates))
-const loadTasks = () => api('GET', '/api/tasks').then((r) => (tasks.value = r.tasks))
-const loadHeartbeats = () => api('GET', '/api/heartbeats').then((r) => (heartbeats.value = r.heartbeats))
-const loadQueue = () => api('GET', '/api/queue').then((r) => (queue.value = r.items))
+watch(
+  () => [settings.ui_theme, settings.theme_color],
+  ([tid, col]) => {
+    applyThemeToDom(tid, col)
+    document.title = settings.site_title || '蜂鸟 Hummingbird'
+  },
+)
+
+/* 切换主题：乐观更新 UI + 缓存，立即落库 { ui_theme, theme_color }；失败自动回滚 */
+const selectTheme = async (nextIdRaw) => {
+  const nextId = normalizeThemeId(nextIdRaw)
+  const prevId = normalizeThemeId(settings.ui_theme)
+  const prevColor = settings.theme_color
+  const nextColor = THEME_ACCENTS[nextId]
+
+  settings.ui_theme = nextId
+  settings.theme_color = nextColor
+  syncDomTheme(nextId, nextColor)
+
+  if (!me.value || me.value.must_change_password) return
+  try {
+    await api('PUT', '/api/settings', { ui_theme: nextId, theme_color: nextColor })
+    notify(`已切换至「${nextId}」主题并持久化`)
+  } catch (e) {
+    settings.ui_theme = prevId
+    settings.theme_color = prevColor
+    syncDomTheme(prevId, prevColor)
+    notify('切换主题失败，已回滚：' + e.message)
+  }
+}
+
+const activeShell = computed(() => {
+  switch (normalizeThemeId(settings.ui_theme)) {
+    case 'hardware': return HardwareShell
+    case 'editorial': return EditorialShell
+    case 'matrix': return MatrixShell
+    default: return StudioShell
+  }
+})
+
+const loadSite = async () => {
+  try {
+    const r = await api('GET', '/api/site')
+    const tid = normalizeThemeId(r.ui_theme || DEFAULT_UI_THEME)
+    const color = normalizeHexColor(r.theme_color, THEME_ACCENTS[tid])
+    settings.site_title = r.site_title || settings.site_title
+    settings.site_slogan = r.site_slogan ?? settings.site_slogan
+    settings.site_icon = r.site_icon ?? ''
+    settings.ui_theme = tid
+    settings.theme_color = color
+    document.title = settings.site_title || '蜂鸟 Hummingbird'
+    syncDomTheme(tid, color)
+  } catch {
+    /* 网络暂不可用时维持 localStorage 预涂 */
+  }
+}
+
+const loadOverview = () => api('GET', '/api/overview').then((r) => { overview.value = r || {} })
+const loadChannels = () => api('GET', '/api/channels').then((r) => { channels.value = r.channels || [] })
+const loadTemplates = () => api('GET', '/api/templates').then((r) => { templates.value = r.templates || [] })
+const loadTasks = () => api('GET', '/api/tasks').then((r) => { tasks.value = r.tasks || [] })
+const loadHeartbeats = () => api('GET', '/api/heartbeats').then((r) => { heartbeats.value = r.heartbeats || [] })
+const loadQueue = () =>
+  api('GET', '/api/queue').then((r) => {
+    queue.value = r.items || []
+    queuePaused.value = Boolean(r.paused)
+  })
 const loadLogs = () => {
   const q = new URLSearchParams()
   if (logFilter.status) q.set('status', logFilter.status)
@@ -102,29 +169,22 @@ const loadLogs = () => {
   q.set('page', String(logFilter.page || 1))
   return api('GET', '/api/messages?' + q).then((r) => {
     logs.value = r.messages || []
-    logTotal.value = r.total ?? 0
+    logTotal.value = Number(r.total ?? 0)
+    logOkCount.value = Number(r.ok_count ?? 0)
+    logAvgCostMs.value = Number(r.avg_cost_ms ?? 0)
   })
 }
 const loadSettings = async () => {
   const r = await api('GET', '/api/settings')
-  Object.assign(settings, r.settings)
+  Object.assign(settings, r.settings || {})
+  settings.ui_theme = normalizeThemeId(settings.ui_theme)
+  settings.theme_color = normalizeHexColor(settings.theme_color, THEME_ACCENTS[settings.ui_theme])
   maintState.active = Boolean(r.maintenance_active)
   maintState.mode = r.settings?.maintenance_mode || 'off'
   maintState.until = r.settings?.maintenance_until || ''
-  document.title = settings.site_title || '蜂鸟'
-  document.documentElement.style.setProperty('--theme', settings.theme_color || '#10b981')
+  document.title = settings.site_title || '蜂鸟 Hummingbird'
+  syncDomTheme(settings.ui_theme, settings.theme_color)
 }
-
-const NAV = [
-  ['overview', '📊', '概览'],
-  ['channels', '📡', '渠道'],
-  ['templates', '📝', '模板'],
-  ['tasks', '🔗', '任务'],
-  ['heartbeats', '💓', '失联告警'],
-  ['queue', '⏳', '队列'],
-  ['logs', '🧾', '推送日志'],
-  ['settings', '⚙️', '设置'],
-]
 
 const loadAll = async () => {
   await Promise.all([
@@ -132,88 +192,184 @@ const loadAll = async () => {
     loadHeartbeats(), loadQueue(), loadLogs(), loadSettings(),
   ])
 }
+
 const switchTab = async (t) => {
   tab.value = t
   if (t === 'overview') await Promise.all([loadOverview(), loadSettings()])
-  if (t === 'queue') await loadQueue()
+  if (t === 'channels') await loadChannels()
+  if (t === 'templates') await loadTemplates()
+  if (t === 'tasks') await loadTasks()
   if (t === 'heartbeats') await loadHeartbeats()
+  if (t === 'queue') await loadQueue()
   if (t === 'logs') await loadLogs()
   if (t === 'settings') await loadSettings()
 }
 
-onMounted(async () => {
-  window.addEventListener('keydown', onKeydown)
+const loginForm = reactive({ username: 'admin', password: '' })
+const pwForm = reactive({ old_password: '', new_password: '' })
+const showForceChange = ref(false)
+
+const doLogin = async () => {
   try {
-    const r = await api('GET', '/api/auth/me')
-    me.value = r
-    showForceChange.value = r.must_change_password
+    const r = await api('POST', '/api/auth/login', { ...loginForm })
+    loginForm.password = ''
+    me.value = { username: r.username, must_change_password: r.must_change_password }
+    showForceChange.value = Boolean(r.must_change_password)
     if (!r.must_change_password) await loadAll()
-  } catch { me.value = null }
+  } catch (e) {
+    notify('登录失败：' + e.message)
+  }
+}
+
+const doChangePw = async () => {
+  try {
+    await api('PUT', '/api/auth/password', { ...pwForm })
+    pwForm.old_password = ''
+    pwForm.new_password = ''
+    me.value.must_change_password = false
+    showForceChange.value = false
+    notify('密码已修改')
+    await loadAll()
+  } catch (e) {
+    notify('修改失败：' + e.message)
+  }
+}
+
+const doLogout = async () => {
+  try {
+    await api('POST', '/api/auth/logout')
+  } finally {
+    me.value = null
+    showForceChange.value = false
+    await loadSite()
+  }
+}
+
+onMounted(async () => {
+  window.addEventListener('keydown', onGlobalKeydown)
+  const sitePromise = loadSite()
+  const mePromise = api('GET', '/api/auth/me')
+    .then(async (r) => {
+      me.value = r
+      showForceChange.value = Boolean(r.must_change_password)
+      if (!r.must_change_password) await loadAll()
+    })
+    .catch(() => {
+      me.value = null
+    })
+  await Promise.allSettled([sitePromise, mePromise])
+})
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onGlobalKeydown)
+  clearTimeout(toastTimer)
 })
 </script>
 
 <template>
-  <div v-if="me && showForceChange" class="login-wrap">
-    <div class="card login-box">
-      <h1>修改初始密码</h1>
-      <p class="muted">首次登录必须修改初始密码后才能使用</p>
-      <label class="field">旧密码 <input type="password" v-model="pwForm.old_password" /></label>
-      <label class="field" style="margin-top:10px">新密码（≥8位） <input type="password" v-model="pwForm.new_password" @keyup.enter="doChangePw" /></label>
-      <button style="margin-top:16px" @click="doChangePw">确认修改</button>
+  <!-- 首次登录强制改密 -->
+  <div v-if="me && showForceChange" class="hb-auth-wrap">
+    <form class="hb-auth-card" @submit.prevent="doChangePw">
+      <div class="hb-auth-brand">
+        <span class="hb-auth-mark"><HbIcon name="bird" :size="18" /></span>
+        <div>
+          <h1>修改初始密码</h1>
+          <div class="hb-muted">{{ settings.site_title || '蜂鸟 Hummingbird' }}</div>
+        </div>
+      </div>
+      <p class="hb-muted" style="margin: 0">首次登录必须修改初始密码后才能进入管理台。</p>
+      <label class="hb-field">
+        <span>旧密码</span>
+        <input v-model="pwForm.old_password" class="hb-input" type="password" autocomplete="current-password" required />
+      </label>
+      <label class="hb-field">
+        <span>新密码（至少 8 位）</span>
+        <input v-model="pwForm.new_password" class="hb-input" type="password" autocomplete="new-password" required />
+      </label>
+      <button type="submit" class="hb-btn primary">保存并进入管理台</button>
+    </form>
+  </div>
+
+  <!-- 登录页（未登录时严格匹配 GET /api/site 公开主题与强调色） -->
+  <div v-else-if="me === null" class="hb-auth-wrap">
+    <form class="hb-auth-card" @submit.prevent="doLogin">
+      <div class="hb-auth-brand">
+        <span class="hb-auth-mark"><HbIcon name="bird" :size="18" /></span>
+        <div>
+          <h1>{{ settings.site_title || '蜂鸟 Hummingbird' }}</h1>
+          <div class="hb-muted">{{ settings.site_slogan || '轻量多渠道消息推送网关' }}</div>
+        </div>
+      </div>
+      <label class="hb-field">
+        <span>用户名</span>
+        <input v-model="loginForm.username" class="hb-input" autocomplete="username" required />
+      </label>
+      <label class="hb-field">
+        <span>密码</span>
+        <input v-model="loginForm.password" class="hb-input" type="password" autocomplete="current-password" required />
+      </label>
+      <button type="submit" class="hb-btn primary">登录管理台</button>
+    </form>
+  </div>
+
+  <!-- 加载探测态 -->
+  <div v-else-if="me === undefined" class="hb-auth-wrap">
+    <div class="hb-muted">正在加载管理台…</div>
+  </div>
+
+  <!-- 四套独立主题外壳 -->
+  <component
+    :is="activeShell"
+    v-else
+    :tab="tab"
+    :settings="settings"
+    :maint-state="maintState"
+    :overview="overview"
+    :channels="channels"
+    :templates="templates"
+    :tasks="tasks"
+    :heartbeats="heartbeats"
+    :queue="queue"
+    :queue-paused="queuePaused"
+    :logs="logs"
+    :log-total="logTotal"
+    :log-ok-count="logOkCount"
+    :log-avg-cost-ms="logAvgCostMs"
+    :log-filter="logFilter"
+    :api="api"
+    :notify="notify"
+    :ask-confirm="askConfirm"
+    :select-theme="selectTheme"
+    @switch-tab="switchTab"
+    @refresh="loadAll"
+    @refresh-queue="loadQueue"
+    @refresh-logs="loadLogs"
+    @logout="doLogout"
+    @token-issued="issuedSecret = $event"
+  />
+
+  <!-- 一次性令牌展示弹窗 -->
+  <TokenRevealModal v-if="issuedSecret" :secret="issuedSecret" :notify="notify" @close="issuedSecret = null" />
+
+  <!-- 通用确认弹窗 -->
+  <div v-if="confirmState.show" class="hb-overlay" @click.self="confirmState.show = false">
+    <div class="hb-modal sm" role="dialog" aria-modal="true">
+      <div class="hb-modal-head">
+        <h3>{{ confirmState.title }}</h3>
+        <button class="hb-btn sm ghost" @click="confirmState.show = false" aria-label="关闭">
+          <HbIcon name="close" :size="15" />
+        </button>
+      </div>
+      <div class="hb-modal-body">
+        <p style="margin: 0">{{ confirmState.message }}</p>
+      </div>
+      <div class="hb-modal-foot">
+        <button type="button" class="hb-btn" @click="confirmState.show = false">取消</button>
+        <button type="button" class="hb-btn primary" @click="runConfirm">确定</button>
+      </div>
     </div>
   </div>
 
-  <div v-else-if="me === null" class="login-wrap">
-    <div class="card login-box">
-      <h1>🐦 {{ settings.site_title || '蜂鸟 Hummingbird' }}</h1>
-      <p class="muted">{{ settings.site_slogan || '轻量多渠道消息推送网关' }}</p>
-      <label class="field">用户名 <input v-model="loginForm.username" @keyup.enter="doLogin" /></label>
-      <label class="field" style="margin-top:10px">密码 <input type="password" v-model="loginForm.password" @keyup.enter="doLogin" /></label>
-      <button style="margin-top:16px" @click="doLogin">登 录</button>
-    </div>
-  </div>
-
-  <div v-else-if="me" class="layout">
-    <aside class="sidebar">
-      <div class="brand">🐦 {{ settings.site_title || '蜂鸟' }}<small>{{ settings.site_slogan }}</small></div>
-      <div v-for="[id, icon, label] in NAV" :key="id"
-           class="nav-item" :class="{ active: tab === id }" @click="switchTab(id)">
-        {{ icon }} {{ label }}
-      </div>
-      <div class="nav-item" style="margin-top:auto" @click="doLogout">🚪 退出登录</div>
-    </aside>
-
-    <main class="main">
-      <div v-if="isMaintenanceActive" class="maint-banner">
-        <span>
-          ⚠️ 当前处于全局维护模式（<strong>{{ maintState.mode === 'drop' ? '丢弃推送 drop' : '延后投递 defer' }}</strong>）<span v-if="maintState.until">，预计至 {{ maintState.until }} UTC</span>
-        </span>
-        <button class="ghost" style="background:#fff;border-color:#f59e0b;color:#92400e;padding:4px 12px" @click="disableMaintenance">关闭维护模式</button>
-      </div>
-      <OverviewTab v-if="tab === 'overview'" :overview="overview" />
-      <ChannelsTab v-else-if="tab === 'channels'" :channels="channels" :api="api" :notify="notify" :askConfirm="askConfirm" @refresh="loadChannels" />
-      <TemplatesTab v-else-if="tab === 'templates'" :templates="templates" :api="api" :notify="notify" :askConfirm="askConfirm" @refresh="loadTemplates" />
-      <TasksTab v-else-if="tab === 'tasks'" :tasks="tasks" :templates="templates" :channels="channels" :api="api" :notify="notify" :askConfirm="askConfirm" @refresh="loadTasks" />
-      <HeartbeatsTab v-else-if="tab === 'heartbeats'" :heartbeats="heartbeats" :tasks="tasks" :api="api" :notify="notify" :askConfirm="askConfirm" @refresh="loadHeartbeats" />
-      <QueueTab v-else-if="tab === 'queue'" :queue="queue" :api="api" :notify="notify" :askConfirm="askConfirm" @refresh="loadQueue" />
-      <LogsTab v-else-if="tab === 'logs'" :logs="logs" :tasks="tasks" :channels="channels" :logTotal="logTotal" :logFilter="logFilter" :api="api" :notify="notify" @refresh="loadLogs" />
-      <SettingsTab v-else-if="tab === 'settings'" :settings="settings" :api="api" :notify="notify" @saved="() => { loadSettings(); loadQueue(); loadOverview() }" @imported="loadAll" />
-    </main>
-  </div>
-
-  <div v-else class="login-wrap"><div class="splash">🐦</div></div>
-
-  <div v-if="confirmState.show" class="overlay" @click.self="confirmState.show = false">
-    <div class="modal" style="width:400px">
-      <div class="modal-head"><h3>{{ confirmState.title }}</h3>
-        <button class="modal-x" @click="confirmState.show = false">✕</button></div>
-      <div class="modal-body"><p style="margin:0;line-height:1.8">{{ confirmState.message }}</p></div>
-      <div class="modal-foot">
-        <button class="ghost" @click="confirmState.show = false">取消</button>
-        <button class="danger" style="background:var(--danger);border-color:var(--danger);color:#fff" @click="runConfirm">确认</button>
-      </div>
-    </div>
-  </div>
-
-  <div v-if="toast" class="toast">{{ toast }}</div>
+  <!-- Toast -->
+  <div v-if="toast" class="hb-toast" role="status">{{ toast }}</div>
 </template>

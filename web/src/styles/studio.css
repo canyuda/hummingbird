@@ -1,0 +1,269 @@
+/* 主题 A · 右抽屉流（Studio Split-Drawer）—— 深石墨信号工作室，严格限定 [data-hb-theme="studio"] */
+
+[data-hb-theme="studio"] {
+  --hb-font-sans: "Instrument Sans", system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --hb-bg: #101216;
+  --hb-surface: #171a20;
+  --hb-surface-alt: #1e222a;
+  --hb-input-bg: #101216;
+  --hb-code-bg: #0c0e12;
+  --hb-hover: #242934;
+  --hb-border: #252a34;
+  --hb-border-strong: #363e4d;
+  --hb-ink: #eceff4;
+  --hb-muted: #9aa4b4;
+  --hb-ok: #4ade80;
+  --hb-warn: #f4b25c;
+  --hb-warn-ink: #f8d49b;
+  --hb-danger: #f27c7f;
+  --hb-accent-text: color-mix(in srgb, var(--hb-accent) 76%, #ffffff);
+  --hb-radius: 7px;
+  --hb-control-h: 36px;
+  --hb-toast-bg: #242934;
+  --hb-toast-fg: #f1f5f9;
+  background: var(--hb-bg);
+  color: var(--hb-ink);
+}
+
+[data-hb-theme="studio"] .st-shell {
+  display: grid;
+  grid-template-columns: 214px minmax(0, 1fr);
+  min-height: 100vh;
+}
+
+[data-hb-theme="studio"] .st-sidebar {
+  background: var(--hb-surface);
+  border-right: 1px solid var(--hb-border);
+  padding: 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+}
+
+[data-hb-theme="studio"] .st-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 6px 12px;
+  border-bottom: 1px solid var(--hb-border);
+}
+
+[data-hb-theme="studio"] .st-brand-mark {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  background: var(--hb-bg);
+  border: 1px solid var(--hb-border-strong);
+  color: var(--hb-accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+[data-hb-theme="studio"] .st-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+[data-hb-theme="studio"] .st-nav-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--hb-muted);
+  padding: 0 9px 4px;
+  letter-spacing: 0.04em;
+}
+
+[data-hb-theme="studio"] .st-nav-btn {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--hb-muted);
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+  font-size: 13.5px;
+}
+
+[data-hb-theme="studio"] .st-nav-btn:hover {
+  background: var(--hb-surface-alt);
+  color: var(--hb-ink);
+}
+
+[data-hb-theme="studio"] .st-nav-btn.active {
+  background: color-mix(in srgb, var(--hb-accent) 16%, var(--hb-surface-alt));
+  border-color: color-mix(in srgb, var(--hb-accent) 42%, transparent);
+  color: var(--hb-ink);
+  font-weight: 600;
+}
+
+[data-hb-theme="studio"] .st-nav-badge {
+  margin-left: auto;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--hb-surface-alt);
+  color: var(--hb-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+[data-hb-theme="studio"] .st-nav-badge.err {
+  background: color-mix(in srgb, #dc2626 22%, transparent);
+  color: var(--hb-danger);
+}
+
+[data-hb-theme="studio"] .st-foot {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--hb-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+[data-hb-theme="studio"] .st-main {
+  min-width: 0;
+  padding: 20px 26px 40px;
+}
+
+[data-hb-theme="studio"] .st-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+[data-hb-theme="studio"] .st-topbar h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+[data-hb-theme="studio"] .st-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+@media (max-width: 900px) {
+  [data-hb-theme="studio"] .st-stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+[data-hb-theme="studio"] .st-stat {
+  border: 1px solid var(--hb-border);
+  border-radius: 8px;
+  background: var(--hb-surface);
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+[data-hb-theme="studio"] .st-stat span {
+  font-size: 12px;
+  color: var(--hb-muted);
+}
+
+[data-hb-theme="studio"] .st-stat b {
+  font-size: 22px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-hb-theme="studio"] .st-card {
+  border: 1px solid var(--hb-border);
+  border-radius: 9px;
+  background: var(--hb-surface);
+  overflow: hidden;
+}
+
+/* 右侧滑出抽屉 */
+[data-hb-theme="studio"] .st-drawer-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 55;
+  background: rgba(5, 7, 10, 0.56);
+  display: flex;
+  justify-content: flex-end;
+}
+
+[data-hb-theme="studio"] .st-drawer {
+  width: min(560px, 100vw);
+  height: 100vh;
+  background: var(--hb-surface);
+  border-left: 1px solid var(--hb-border-strong);
+  display: flex;
+  flex-direction: column;
+  box-shadow: -20px 0 48px rgba(0, 0, 0, 0.36);
+}
+
+[data-hb-theme="studio"] .st-drawer-head {
+  padding: 15px 20px;
+  border-bottom: 1px solid var(--hb-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+[data-hb-theme="studio"] .st-drawer-head h3 {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 600;
+}
+
+[data-hb-theme="studio"] .st-drawer-body {
+  padding: 18px 20px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+[data-hb-theme="studio"] .st-mobile-bar {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  [data-hb-theme="studio"] .st-shell {
+    grid-template-columns: 1fr;
+  }
+  [data-hb-theme="studio"] .st-mobile-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    background: var(--hb-surface);
+    border-bottom: 1px solid var(--hb-border);
+    position: sticky;
+    top: 0;
+    z-index: 30;
+  }
+  [data-hb-theme="studio"] .st-sidebar {
+    display: none;
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: 248px;
+    z-index: 45;
+    box-shadow: 16px 0 40px rgba(0, 0, 0, 0.45);
+  }
+  [data-hb-theme="studio"] .st-sidebar.open {
+    display: flex;
+  }
+  [data-hb-theme="studio"] .st-main {
+    padding: 16px 14px 36px;
+  }
+}

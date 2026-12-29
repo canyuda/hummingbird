@@ -149,19 +149,23 @@ impl DeliveryOutcome {
         })
     }
 
-    pub fn to_test_result_json(&self, template_name: &str) -> Value {
+    pub fn to_test_result_json(&self, template_name: &str, title: &str, fallback: bool) -> Value {
         if self.missing {
             return json!({
                 "template": template_name,
+                "title": title,
                 "channel": self.channel_name,
                 "status": "failed",
+                "fallback": fallback,
                 "error": self.error,
             });
         }
         json!({
             "template": template_name,
+            "title": title,
             "channel": self.channel_name,
             "status": if self.ok { "ok" } else { "failed" },
+            "fallback": fallback,
             "via_proxy": self.via_proxy,
             "error": self.error,
             "cost_ms": self.cost_ms,

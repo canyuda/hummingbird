@@ -204,6 +204,7 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
                         &until_utc,
                         "quiet hours deferred",
                         &task.retry,
+                        false,
                     );
                 }
                 state.scheduler.wake();
@@ -239,6 +240,7 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
                             error: missing.error.as_deref(),
                             cost_ms: 0,
                             retries: 0,
+                            is_fallback: false,
                         },
                     );
                     results.push(missing.to_push_result_json(msg_idx, &item.template_ref));
@@ -277,6 +279,7 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
                     &next_at,
                     delivery::RATE_LIMITED_ERR,
                     &task.retry,
+                    false,
                 );
                 state.scheduler.wake();
                 primary_pending_queue = true;
@@ -302,6 +305,7 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
                     &msg,
                     outcome.error.as_deref(),
                     &task.retry,
+                    false,
                 );
                 state.scheduler.wake();
                 primary_pending_queue = true;
@@ -334,6 +338,7 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
                     error: outcome.error.as_deref(),
                     cost_ms: outcome.cost_ms,
                     retries: outcome.retries as i64,
+                    is_fallback: false,
                 },
             );
             results.push(outcome.to_push_result_json(msg_idx, &item.template_ref));
@@ -358,6 +363,7 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
                             error: missing.error.as_deref(),
                             cost_ms: 0,
                             retries: 0,
+                            is_fallback: true,
                         },
                     );
                     let mut r = missing.to_push_result_json(msg_idx, &item.template_ref);
@@ -380,6 +386,7 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
                         &next_at,
                         delivery::RATE_LIMITED_ERR,
                         &task.retry,
+                        true,
                     );
                     state.scheduler.wake();
                     results.push(json!({
@@ -407,6 +414,7 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
                         error: outcome.error.as_deref(),
                         cost_ms: outcome.cost_ms,
                         retries: outcome.retries as i64,
+                        is_fallback: true,
                     },
                 );
                 let mut r = outcome.to_push_result_json(msg_idx, &item.template_ref);

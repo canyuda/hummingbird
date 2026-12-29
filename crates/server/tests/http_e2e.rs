@@ -291,7 +291,36 @@ fn full_gateway_http_e2e() {
 
     let mut cli = Client::new(format!("http://{srv_addr}"));
 
-    // 1. Health & login & CSRF & forced password change
+    // 1. Health, schema v3 ui_theme row, public /api/site, font MIME, login & CSRF & forced password change
+    state.db.with_conn(|conn| {
+        let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(ver, 3);
+        let theme: String = conn
+            .query_row("SELECT value FROM settings WHERE key = 'ui_theme'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(theme, "studio");
+    });
+
+    let (st, site_pub) = cli.json_req("GET", "/api/site", false, None);
+    assert_eq!(st, 200);
+    let site_obj = site_pub.as_object().unwrap();
+    assert_eq!(site_obj.len(), 5);
+    assert_eq!(site_obj["ui_theme"], "studio");
+    assert_eq!(site_obj["theme_color"], "#10b981");
+    assert!(!site_obj.contains_key("log_retention_days"));
+    assert!(!site_obj.contains_key("maintenance_mode"));
+
+    let font_resp = ureq::get(&format!("http://{srv_addr}/fonts/instrument-sans/latin.woff2"))
+        .call()
+        .expect("font woff2 served");
+    assert_eq!(font_resp.status(), 200);
+    assert_eq!(font_resp.header("Content-Type"), Some("font/woff2"));
+    let ofl_resp = ureq::get(&format!("http://{srv_addr}/fonts/instrument-sans/OFL.txt"))
+        .call()
+        .expect("OFL.txt served");
+    assert_eq!(ofl_resp.status(), 200);
+    assert_eq!(ofl_resp.header("Content-Type"), Some("text/plain; charset=utf-8"));
+
     let (st, hb) = cli.json_req("GET", "/api/health", false, None);
     assert_eq!(st, 200);
     assert_eq!(hb["status"], "ok");
@@ -327,6 +356,67 @@ fn full_gateway_http_e2e() {
         .0,
         200
     );
+    // 常态已登录会话（must_change_password = false）改密：缺 X-Requested-With -> 403，携带 -> 200
+    assert_eq!(
+        cli.json_req(
+            "PUT",
+            "/api/auth/password",
+            false,
+            Some(json!({"old_password": "NewPassword123!", "new_password": "RotatedPass456!"})),
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        cli.json_req(
+            "PUT",
+            "/api/auth/password",
+            true,
+            Some(json!({"old_password": "NewPassword123!", "new_password": "RotatedPass456!"})),
+        )
+        .0,
+        200
+    );
+    // 改回 NewPassword123! 供后续 cli2 登录断言复用
+    assert_eq!(
+        cli.json_req(
+            "PUT",
+            "/api/auth/password",
+            true,
+            Some(json!({"old_password": "RotatedPass456!", "new_password": "NewPassword123!"})),
+        )
+        .0,
+        200
+    );
+
+    // 主题切换联动公开 /api/site，非法主题 400 原子回滚
+    assert_eq!(
+        cli.json_req(
+            "PUT",
+            "/api/settings",
+            true,
+            Some(json!({"ui_theme": "matrix", "theme_color": "#1b60cc"})),
+        )
+        .0,
+        200
+    );
+    let mut anon = Client::new(format!("http://{srv_addr}"));
+    let (_, site_m) = anon.json_req("GET", "/api/site", false, None);
+    assert_eq!(site_m["ui_theme"], "matrix");
+    assert_eq!(site_m["theme_color"], "#1b60cc");
+    assert_eq!(
+        cli.json_req(
+            "PUT",
+            "/api/settings",
+            true,
+            Some(json!({"site_title": "ShouldRollback", "ui_theme": "neon"})),
+        )
+        .0,
+        400
+    );
+    let (_, st_after_bad) = cli.json_req("GET", "/api/settings", false, None);
+    assert_eq!(st_after_bad["settings"]["site_title"], "蜂鸟 Hummingbird");
+    assert_eq!(st_after_bad["settings"]["ui_theme"], "matrix");
 
     // 2. Channels CRUD + CSRF + masking round-trip
     assert_eq!(
@@ -554,6 +644,8 @@ fn full_gateway_http_e2e() {
     assert_eq!(serde_json::from_str::<Value>(&pd).unwrap()["results"][0]["status"], "deferred");
     let (_, q) = cli.json_req("GET", "/api/queue", false, None);
     assert_eq!(q["total"], 1);
+    assert_eq!(q["paused"], false);
+    assert!(q["items"][0]["body"].as_str().unwrap().contains("later"));
     let qid = q["items"][0]["id"].as_i64().unwrap();
     assert_eq!(cli.json_req("DELETE", &format!("/api/queue/{qid}"), true, None).0, 200);
     let (drain_st, drain_body) = cli.json_req("POST", "/api/queue/drain", true, None);
@@ -614,6 +706,54 @@ fn full_gateway_http_e2e() {
     assert_eq!(pfbv["results"][0]["status"], "failed");
     assert_eq!(pfbv["results"][1]["status"], "ok");
     assert_eq!(pfbv["results"][1]["fallback"], true);
+
+    // 验证 /api/messages 聚合指标与 is_fallback / task_id / channel_id 及 replay 保留
+    let (_, msgs_all) = cli.json_req("GET", "/api/messages", false, None);
+    assert!(msgs_all["ok_count"].as_i64().unwrap() >= 1);
+    assert!(msgs_all["avg_cost_ms"].is_number());
+    let fb_row = msgs_all["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["is_fallback"] == true && m["status"] == "ok")
+        .expect("fallback ok log row present")
+        .clone();
+    assert!(fb_row["task_id"].is_number());
+    assert!(fb_row["channel_id"].is_number());
+    let fb_log_id = fb_row["id"].as_i64().unwrap();
+    assert_eq!(
+        cli.json_req("GET", &format!("/api/messages/{fb_log_id}"), false, None).1["message"]["is_fallback"],
+        true
+    );
+    let (_, fb_rep) = cli.json_req("POST", &format!("/api/messages/{fb_log_id}/replay"), true, None);
+    let fb_rep_id = fb_rep["log_id"].as_i64().unwrap();
+    assert_eq!(
+        cli.json_req("GET", &format!("/api/messages/{fb_rep_id}"), false, None).1["message"]["is_fallback"],
+        true
+    );
+
+    // 验证 /api/overview runtime（含当前 OS 非零 rss_bytes）、/api/channels 与 /api/tasks 近 7 日统计
+    let (_, ov) = cli.json_req("GET", "/api/overview", false, None);
+    assert!(ov["templates"].as_i64().unwrap() >= 3);
+    assert!(ov["logs_total"].as_i64().unwrap() > 0);
+    assert_eq!(ov["runtime"]["schema_version"], 3);
+    assert_eq!(ov["runtime"]["rss_budget_bytes"], 16_777_216);
+    assert!(ov["runtime"]["binary_bytes"].as_u64().unwrap() > 0);
+    assert!(ov["runtime"]["db_bytes"].as_u64().unwrap() > 0);
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    assert!(ov["runtime"]["rss_bytes"].as_u64().unwrap() > 0);
+
+    let (_, chs_stat) = cli.json_req("GET", "/api/channels", false, None);
+    let ch_ok_stat = chs_stat["channels"].as_array().unwrap().iter().find(|c| c["id"] == ch_ok).unwrap();
+    assert!(ch_ok_stat["ok_7d"].as_i64().unwrap() >= 1);
+    assert!(ch_ok_stat["last_ok_at"].is_string());
+    let ch_fail_stat = chs_stat["channels"].as_array().unwrap().iter().find(|c| c["id"] == ch_fail).unwrap();
+    assert!(ch_fail_stat["failed_7d"].as_i64().unwrap() >= 1);
+
+    let (_, tks_stat) = cli.json_req("GET", "/api/tasks", false, None);
+    let main_tk_stat = tks_stat["tasks"].as_array().unwrap().iter().find(|t| t["name"] == "main-task").unwrap();
+    assert!(main_tk_stat["total_7d"].as_i64().unwrap() >= 1);
+    assert!(main_tk_stat["ok_7d"].as_i64().unwrap() >= 1);
 
     // Async retry: scheduler drains autonomously with NO follow-up HTTP polling on /api/messages
     let tok_async = cli
@@ -692,9 +832,19 @@ fn full_gateway_http_e2e() {
         assert!(hb_wait.elapsed() < Duration::from_secs(5), "heartbeat never turned down");
         thread::sleep(Duration::from_millis(100));
     }
+    // 心跳 down 期间 overdue_secs 为非负整数，且被心跳引用的任务拒绝删除（409）
+    let (_, hbs_down) = cli.json_req("GET", "/api/heartbeats", false, None);
+    let hb_down_row = hbs_down["heartbeats"].as_array().unwrap().iter().find(|h| h["name"] == "nightly").unwrap();
+    assert_eq!(hb_down_row["status"], "down");
+    assert!(hb_down_row["overdue_secs"].as_i64().unwrap() >= 0);
+    assert_eq!(cli.json_req("DELETE", &format!("/api/tasks/{main_task_id}"), true, None).0, 409);
+
     let (st, rec_txt, _, _) = cli.req("POST", &format!("/hb/{hb_tok}"), false, None, None);
     assert_eq!(st, 200);
     assert_eq!(serde_json::from_str::<Value>(&rec_txt).unwrap()["recovered"], true);
+    let (_, hbs_up) = cli.json_req("GET", "/api/heartbeats", false, None);
+    let hb_up_row = hbs_up["heartbeats"].as_array().unwrap().iter().find(|h| h["name"] == "nightly").unwrap();
+    assert!(hb_up_row["overdue_secs"].is_null());
 
     // Verify webhook received both down and recovered
     let hook_bodies = hook.received.lock().unwrap().clone();
@@ -833,6 +983,35 @@ fn full_gateway_http_e2e() {
         Some(json!({"alerts": [], "status": "firing", "msg": "dropped"})),
     );
     assert_eq!(serde_json::from_str::<Value>(&md).unwrap()["results"][0]["status"], "silenced");
+    // 维护期任务测试：绕过 drop 拦截、主败后单次测备用并附带 title/fallback，且不写入 push_logs
+    let fb_task_id = cli.json_req("GET", "/api/tasks", false, None).1["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "fb-task")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let logs_before_test = cli.json_req("GET", "/api/overview", false, None).1["logs_total"].as_i64().unwrap();
+    let (tt_st, tt_body) = cli.json_req(
+        "POST",
+        &format!("/api/tasks/{fb_task_id}/test"),
+        true,
+        Some(json!({"variables": {"alerts": [], "status": "firing", "msg": "test-under-maint"}})),
+    );
+    assert_eq!(tt_st, 200);
+    let tt_res = tt_body["results"].as_array().unwrap();
+    assert_eq!(tt_res.len(), 2);
+    assert_eq!(tt_res[0]["fallback"], false);
+    assert_eq!(tt_res[0]["status"], "failed");
+    assert_eq!(tt_res[1]["fallback"], true);
+    assert_eq!(tt_res[1]["status"], "ok");
+    assert_eq!(tt_res[1]["title"], "告警:firing");
+    assert_eq!(
+        cli.json_req("GET", "/api/overview", false, None).1["logs_total"].as_i64().unwrap(),
+        logs_before_test
+    );
+
     assert_eq!(
         cli.json_req(
             "PUT",
@@ -843,6 +1022,7 @@ fn full_gateway_http_e2e() {
         .0,
         200
     );
+    assert_eq!(cli.json_req("GET", "/api/queue", false, None).1["paused"], true);
     let (_, mdef, _, _) = cli.req(
         "POST",
         &format!("/push/{tok_sig}?template=alert"),
@@ -897,7 +1077,16 @@ fn full_gateway_http_e2e() {
     assert!(!exp_masked.to_string().contains("e2e-tok"));
     let (st, exp_full) = cli.json_req("GET", "/api/settings/export?include_secrets=1", false, None);
     assert_eq!(st, 200);
+    assert_eq!(exp_full["settings"]["ui_theme"], "matrix");
     assert!(exp_full.to_string().contains("e2e-wh-sec"));
+    // 导入非法 ui_theme 返回 400 并回滚
+    let mut bad_exp = exp_full.clone();
+    bad_exp["settings"]["ui_theme"] = json!("invalid");
+    assert_eq!(cli.json_req("POST", "/api/settings/import", true, Some(bad_exp)).0, 400);
+    assert_eq!(
+        cli.json_req("GET", "/api/settings", false, None).1["settings"]["ui_theme"],
+        "matrix"
+    );
     // Import back in skip mode succeeds idempotently
     let (st, imp_res) = cli.json_req("POST", "/api/settings/import", true, Some(exp_full));
     assert_eq!(st, 200);

@@ -1,0 +1,5 @@
+/* 蜂鸟内置本地 SIL OFL 可变字体集合（零外部 CDN 请求，详见各目录 OFL.txt） */
+@import "./instrument-sans/font.css";
+@import "./public-sans/font.css";
+@import "./figtree/font.css";
+@import "./familjen-grotesk/font.css";

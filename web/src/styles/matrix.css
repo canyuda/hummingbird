@@ -1,0 +1,204 @@
+/* 主题 D · 暗夜高密双屏矩阵（Nocturne Split-Matrix）—— 58/42 常驻双屏 + 32px 紧凑控件 + <900px 单屏推入 */
+
+[data-hb-theme="matrix"] {
+  --hb-font-sans: "Familjen Grotesk", system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --hb-bg: #0b0e11;
+  --hb-surface: #11161b;
+  --hb-surface-alt: #0e1318;
+  --hb-input-bg: #0b0e11;
+  --hb-code-bg: #080b0e;
+  --hb-hover: #182028;
+  --hb-sel: #132238;
+  --hb-border: #1c242c;
+  --hb-border-strong: #2b3540;
+  --hb-ink: #e6edf3;
+  --hb-muted: #939da8;
+  --hb-ok: #56d364;
+  --hb-warn: #e3b341;
+  --hb-warn-ink: #f0d07a;
+  --hb-danger: #ff7b72;
+  --hb-accent-text: color-mix(in srgb, var(--hb-accent) 70%, #ffffff);
+  --hb-radius: 4px;
+  --hb-control-h: 32px;
+  --hb-toast-bg: #1c242c;
+  --hb-toast-fg: #f0f6fc;
+  background: var(--hb-bg);
+  color: var(--hb-ink);
+  font-size: 13px;
+}
+
+[data-hb-theme="matrix"] .mx-bar {
+  min-height: 44px;
+  background: var(--hb-surface);
+  border-bottom: 1px solid var(--hb-border-strong);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 12px;
+  position: sticky;
+  top: 0;
+  z-index: 25;
+  flex-wrap: wrap;
+}
+
+[data-hb-theme="matrix"] .mx-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+[data-hb-theme="matrix"] .mx-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  font-size: 13.5px;
+  white-space: nowrap;
+  color: var(--hb-ink);
+}
+
+[data-hb-theme="matrix"] .mx-brand .hb-icon {
+  color: var(--hb-accent);
+}
+
+[data-hb-theme="matrix"] .mx-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+[data-hb-theme="matrix"] .mx-tab {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-size: 12px;
+  color: var(--hb-muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+[data-hb-theme="matrix"] .mx-tab:hover {
+  color: var(--hb-ink);
+  background: var(--hb-border);
+}
+
+[data-hb-theme="matrix"] .mx-tab.active {
+  color: var(--hb-ink);
+  background: var(--hb-bg);
+  border-color: var(--hb-accent);
+  font-weight: 600;
+}
+
+[data-hb-theme="matrix"] .mx-key {
+  font-family: var(--hb-font-mono);
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid var(--hb-border-strong);
+  color: var(--hb-muted);
+  background: var(--hb-bg);
+}
+
+[data-hb-theme="matrix"] .mx-body {
+  flex: 1;
+  padding: 12px;
+}
+
+[data-hb-theme="matrix"] .mx-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.38fr) minmax(320px, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+[data-hb-theme="matrix"] .mx-pane {
+  border: 1px solid var(--hb-border-strong);
+  border-radius: 4px;
+  background: var(--hb-surface);
+  overflow: hidden;
+  min-width: 0;
+}
+
+[data-hb-theme="matrix"] .mx-pane-head {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--hb-border-strong);
+  background: var(--hb-surface-alt);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+[data-hb-theme="matrix"] .mx-pane-body {
+  padding: 12px;
+}
+
+[data-hb-theme="matrix"] .mx-tr {
+  cursor: pointer;
+}
+
+[data-hb-theme="matrix"] .mx-tr:hover td {
+  background: var(--hb-hover);
+}
+
+[data-hb-theme="matrix"] .mx-tr.selected td {
+  background: var(--hb-sel);
+}
+
+[data-hb-theme="matrix"] .mx-stat-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+[data-hb-theme="matrix"] .mx-stat {
+  border: 1px solid var(--hb-border-strong);
+  border-radius: 4px;
+  background: var(--hb-surface);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+[data-hb-theme="matrix"] .mx-stat span {
+  font-size: 11px;
+  color: var(--hb-muted);
+}
+
+[data-hb-theme="matrix"] .mx-stat b {
+  font-size: 18px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-hb-theme="matrix"] .mx-back-btn {
+  display: none;
+}
+
+/* < 900px 单屏推入模式：默认列表，选中/新建/编辑全宽展示并配「← 返回列表」 */
+@media (max-width: 899px) {
+  [data-hb-theme="matrix"] .mx-split {
+    grid-template-columns: 1fr;
+  }
+  [data-hb-theme="matrix"] .mx-split.detail-open .mx-list-pane {
+    display: none;
+  }
+  [data-hb-theme="matrix"] .mx-split:not(.detail-open) .mx-detail-pane {
+    display: none;
+  }
+  [data-hb-theme="matrix"] .mx-back-btn {
+    display: inline-flex;
+  }
+}

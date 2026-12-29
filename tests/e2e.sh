@@ -66,6 +66,12 @@ R=$(J $BASE/api/channels)
 assert_contains "$R" 'password_change_required' "改密前管理 API 被拦截"
 R=$(J -X PUT $BASE/api/auth/password -d "{\"old_password\":\"$INIT_PW\",\"new_password\":\"test-pass-123\"}")
 assert_contains "$R" '"ok":true' "修改密码"
+R=$(J -X PUT $BASE/api/auth/password -d '{"old_password":"test-pass-123","new_password":"test-pass-456"}')
+assert_contains "$R" '"ok":true' "常态会话修改密码"
+R=$(J -X PUT $BASE/api/auth/password -d '{"old_password":"test-pass-456","new_password":"test-pass-123"}')
+assert_contains "$R" '"ok":true' "恢复测试密码"
+R=$(curl -s $BASE/api/site)
+assert_contains "$R" '"ui_theme":"studio"' "未登录公开 /api/site 返回默认主题"
 R=$(curl -s -X POST $BASE/api/auth/login -d '{"username":"admin","password":"wrong"}')
 assert_contains "$R" 'invalid credentials' "错误密码被拒"
 R=$(J $BASE/api/auth/me)
@@ -189,6 +195,7 @@ R=$(J $BASE/api/overview)
 assert_contains "$R" '"today_total":' "概览统计返回"
 assert_contains "$R" '"days7"' "概览含近7天逐日数据"
 assert_contains "$R" '"channels7"' "概览含渠道分布数据"
+assert_contains "$R" '"runtime":' "概览含运行时遥测"
 
 say "推送重试：参数边界 fail fast"
 R=$(J -X POST $BASE/api/tasks -d '{"name":"越界任务","retry":{"max":11},"bindings":[{"template_id":'"$TPL_ID"',"channel_ids":['"$CH_ID"']}]}')
@@ -241,12 +248,22 @@ done
 R=$(J $BASE/api/overview)
 assert_contains "$R" '"pending_retries":0' "终态后待重试清零"
 
-say "设置（站点样式 + 保留天数）"
-R=$(J -X PUT $BASE/api/settings -d '{"site_title":"我的蜂鸟","theme_color":"#ff0000"}')
-assert_contains "$R" '"ok":true' "更新设置"
+say "设置（站点样式 + 主题切换 + 保留天数）"
+R=$(J -X PUT $BASE/api/settings -d '{"site_title":"我的蜂鸟","theme_color":"#ff0000","ui_theme":"editorial"}')
+assert_contains "$R" '"ok":true' "更新设置与主题"
 R=$(J $BASE/api/settings)
 assert_contains "$R" '我的蜂鸟' "设置读取回显"
 assert_contains "$R" '"theme_color":"#ff0000"' "主题色生效"
+assert_contains "$R" '"ui_theme":"editorial"' "主题记录生效"
+R=$(J -X PUT $BASE/api/settings -d '{"ui_theme":"invalid"}')
+assert_contains "$R" 'ui_theme must be one of' "非法主题被拒（400）"
+
+say "任务删除保护（被心跳引用返回 409）"
+R=$(J -X POST $BASE/api/heartbeats -d '{"name":"ref-hb","task_id":1,"template_id":'"$TPL_ID"',"interval_secs":60,"grace_secs":10}')
+HB_ID=$(echo "$R" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
+R=$(J -X DELETE $BASE/api/tasks/1)
+assert_contains "$R" 'referenced by heartbeats' "被心跳引用的任务拒绝删除（409）"
+J -X DELETE $BASE/api/heartbeats/$HB_ID > /dev/null
 
 say "模板删除保护"
 R=$(J -X DELETE $BASE/api/templates/$TPL_ID)

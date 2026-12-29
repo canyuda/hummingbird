@@ -26,10 +26,39 @@ use tiny_http::{Header, Response};
 
 pub fn channels_list(state: &AppState) -> Resp {
     let rows = state.db.with_conn(|conn| {
+        let stats_7d: std::collections::HashMap<i64, (i64, i64)> = conn
+            .prepare(
+                "SELECT channel_id,
+                        COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END), 0)
+                 FROM push_logs
+                 WHERE user_id = 1 AND channel_id IS NOT NULL
+                   AND created_at >= date('now', '-6 days', 'start of day')
+                 GROUP BY channel_id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))
+            .unwrap()
+            .flatten()
+            .collect();
+        let last_ok_map: std::collections::HashMap<i64, String> = conn
+            .prepare(
+                "SELECT channel_id, MAX(created_at)
+                 FROM push_logs
+                 WHERE user_id = 1 AND channel_id IS NOT NULL AND status = 'ok'
+                 GROUP BY channel_id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .flatten()
+            .collect();
+
         let mut stmt = conn
             .prepare("SELECT id, type, name, config_json, enabled, created_at FROM channels ORDER BY id")
             .unwrap();
         stmt.query_map([], |r| {
+            let id: i64 = r.get(0)?;
             let ctype: String = r.get(1)?;
             let cfg_raw: String = r.get(3)?;
             let cfg = serde_json::from_str::<Value>(&cfg_raw).unwrap_or(Value::Null);
@@ -38,13 +67,18 @@ pub fn channels_list(state: &AppState) -> Resp {
             } else {
                 cfg
             };
+            let (ok_7d, failed_7d) = stats_7d.get(&id).copied().unwrap_or((0, 0));
+            let last_ok_at = last_ok_map.get(&id).cloned();
             Ok(json!({
-                "id": r.get::<_, i64>(0)?,
+                "id": id,
                 "type": ctype,
                 "name": r.get::<_, String>(2)?,
                 "config": masked,
                 "enabled": r.get::<_, i64>(4)? != 0,
                 "created_at": r.get::<_, String>(5)?,
+                "ok_7d": ok_7d,
+                "failed_7d": failed_7d,
+                "last_ok_at": last_ok_at,
             }))
         })
         .unwrap()
@@ -513,8 +547,10 @@ pub fn tasks_update(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
 }
 
 pub fn tasks_delete(state: &AppState, id: i64) -> Resp {
-    task::delete(&state.db, id);
-    (200, json!({"ok": true}), None)
+    match task::delete(&state.db, id) {
+        Ok(()) => (200, json!({"ok": true}), None),
+        Err(e) => e.into_resp(),
+    }
 }
 
 pub fn tasks_regenerate(state: &AppState, id: i64) -> Resp {
@@ -528,7 +564,8 @@ pub fn tasks_regenerate(state: &AppState, id: i64) -> Resp {
     }
 }
 
-/// 按绑定逐模板逐渠道发测试：锁外单次发送，不阻塞 SQLite Mutex（#c1）
+/// 按绑定逐模板逐渠道发测试：锁外单次发送，绕过维护/静默/去重拦截且不写 push_logs；
+/// 当某绑定下主渠道全部失败时，按序单次测试备用渠道（任一成功即停）。
 pub fn tasks_test(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
     let filter_tpl = ctx.body["template_id"].as_i64();
     let test_vars = ctx.body.get("variables").unwrap_or(&Value::Null);
@@ -549,9 +586,23 @@ pub fn tasks_test(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
             Ok(m) => m,
             Err(e) => return err(400, &e),
         };
+        let mut any_primary_ok = false;
         for cid in binding.channel_ids {
             let outcome = delivery::send_once(&state.db, &*state.sender, cid, false, &msg);
-            results.push(outcome.to_test_result_json(&binding.template_name));
+            if outcome.ok {
+                any_primary_ok = true;
+            }
+            results.push(outcome.to_test_result_json(&binding.template_name, &msg.title, false));
+        }
+        if !any_primary_ok && !binding.fallback_channel_ids.is_empty() {
+            for fb_cid in binding.fallback_channel_ids {
+                let outcome = delivery::send_once(&state.db, &*state.sender, fb_cid, false, &msg);
+                let ok = outcome.ok;
+                results.push(outcome.to_test_result_json(&binding.template_name, &msg.title, true));
+                if ok {
+                    break;
+                }
+            }
         }
     }
     (200, json!({"results": results}), None)
@@ -683,6 +734,7 @@ pub fn messages_replay(state: &Arc<AppState>, id: i64) -> Resp {
             error: outcome.error.as_deref(),
             cost_ms: outcome.cost_ms,
             retries: 0,
+            is_fallback: src.is_fallback,
         },
     );
     (
@@ -707,11 +759,30 @@ const SETTING_DEFAULTS: &[(&str, &str)] = &[
     ("site_title", "蜂鸟 Hummingbird"),
     ("site_slogan", "轻量多渠道消息推送网关"),
     ("site_icon", ""),
-    ("theme_color", "#16a34a"),
+    ("theme_color", "#10b981"),
+    ("ui_theme", crate::db::DEFAULT_UI_THEME),
     ("log_retention_days", push_log::DEFAULT_RETENTION_DAYS_STR),
     ("maintenance_mode", "off"),
     ("maintenance_until", ""),
 ];
+
+const PUBLIC_SITE_KEYS: &[&str] = &[
+    "site_title",
+    "site_slogan",
+    "site_icon",
+    "theme_color",
+    "ui_theme",
+];
+
+fn validate_ui_theme(v: &Value) -> Result<String, String> {
+    match v.as_str() {
+        Some(s) if crate::db::ALLOWED_UI_THEMES.contains(&s) => Ok(s.to_string()),
+        _ => Err(format!(
+            "ui_theme must be one of: {}",
+            crate::db::ALLOWED_UI_THEMES.join(", ")
+        )),
+    }
+}
 
 fn validate_retention_days(v: &Value) -> Result<String, String> {
     let parsed = match v {
@@ -737,6 +808,7 @@ fn apply_settings_in_tx(
         }
         let val = match k.as_str() {
             "log_retention_days" => validate_retention_days(v).map_err(DomainError::BadRequest)?,
+            "ui_theme" => validate_ui_theme(v).map_err(DomainError::BadRequest)?,
             "maintenance_mode" => MaintenanceMode::from_input(v)
                 .map(|m| m.as_str().to_string())
                 .map_err(DomainError::BadRequest)?,
@@ -763,6 +835,25 @@ fn apply_settings_in_tx(
         crate::queue::release_maintenance_deferred_in_tx(tx);
     }
     Ok((count, turned_off_maintenance))
+}
+
+pub fn site_public_get(state: &AppState) -> Resp {
+    let out = state.db.with_conn(|conn| {
+        let mut map = serde_json::Map::new();
+        for key in PUBLIC_SITE_KEYS {
+            let default = SETTING_DEFAULTS
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, d)| *d)
+                .unwrap_or("");
+            let v: String = conn
+                .query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0))
+                .unwrap_or_else(|_| default.to_string());
+            map.insert((*key).to_string(), json!(v));
+        }
+        map
+    });
+    (200, Value::Object(out), None)
 }
 
 pub fn settings_get(state: &AppState) -> Resp {
@@ -1333,9 +1424,17 @@ pub fn messages_list(state: &Arc<AppState>, ctx: &ReqCtx) -> Resp {
     (200, push_log::list_messages(&state.db, &ctx.query), None)
 }
 
-/// 概览统计（不再派生后台懒触发线程）
+/// 概览统计（不再派生后台懒触发线程，补充 db_path/started_at 采集运行时遥测）
 pub fn overview(state: &Arc<AppState>) -> Resp {
-    (200, push_log::overview(&state.db), None)
+    (
+        200,
+        push_log::overview_with_runtime(
+            &state.db,
+            Some(&state.cfg.db_path),
+            Some(state.started_at),
+        ),
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -1423,6 +1522,77 @@ mod tests {
     }
 
     #[test]
+    fn settings_ui_theme_validation_rollback_and_public_site_whitelist() {
+        let (_tmp, state) = test_state(Arc::new(FakeChannelSender::with_script(vec![])));
+
+        // 默认公开接口仅返回 5 个白名单字段，不泄露运维字段
+        let (st, pub0, _) = site_public_get(&state);
+        assert_eq!(st, 200);
+        let obj0 = pub0.as_object().unwrap();
+        assert_eq!(obj0.len(), 5);
+        assert_eq!(obj0["ui_theme"], "studio");
+        assert_eq!(obj0["theme_color"], "#10b981");
+        assert!(obj0.contains_key("site_title"));
+        assert!(obj0.contains_key("site_slogan"));
+        assert!(obj0.contains_key("site_icon"));
+        assert!(!obj0.contains_key("log_retention_days"));
+        assert!(!obj0.contains_key("maintenance_mode"));
+        assert!(!obj0.contains_key("maintenance_until"));
+        assert!(!obj0.contains_key("maintenance_active"));
+
+        // 仅传 ui_theme 时不隐式修改 theme_color
+        for theme in ["hardware", "editorial", "matrix", "studio"] {
+            assert_eq!(settings_put(&state, &mk_ctx(json!({"ui_theme": theme}))).0, 200);
+            let (_, pub_now, _) = site_public_get(&state);
+            assert_eq!(pub_now["ui_theme"], theme);
+            assert_eq!(pub_now["theme_color"], "#10b981");
+        }
+
+        // 同时传 ui_theme + theme_color 一起落库
+        assert_eq!(
+            settings_put(
+                &state,
+                &mk_ctx(json!({"ui_theme": "matrix", "theme_color": "#1b60cc"}))
+            )
+            .0,
+            200
+        );
+        let (_, pub_m, _) = site_public_get(&state);
+        assert_eq!(pub_m["ui_theme"], "matrix");
+        assert_eq!(pub_m["theme_color"], "#1b60cc");
+
+        // 非法值或非字符串 -> 400 且原子回滚同批次其它字段
+        for bad in [json!("cyberpunk"), json!(""), json!(123), Value::Null] {
+            let (code, _, _) = settings_put(
+                &state,
+                &mk_ctx(json!({"site_title": "ShouldRollback", "ui_theme": bad})),
+            );
+            assert_eq!(code, 400);
+        }
+        let (_, got, _) = settings_get(&state);
+        assert_eq!(got["settings"]["site_title"], "蜂鸟 Hummingbird");
+        assert_eq!(got["settings"]["ui_theme"], "matrix");
+
+        // 导出包含 ui_theme，导入非法 ui_theme 原子回滚，合法导入生效
+        let (_, exported, _) = settings_export(&state, &mk_ctx(Value::Null));
+        assert_eq!(exported["settings"]["ui_theme"], "matrix");
+
+        let mut bad_imp = exported.clone();
+        bad_imp["settings"]["site_title"] = json!("ImpRollback");
+        bad_imp["settings"]["ui_theme"] = json!("unknown-theme");
+        assert_eq!(settings_import(&state, &mk_ctx(bad_imp)).0, 400);
+        let (_, after_bad_imp, _) = settings_get(&state);
+        assert_eq!(after_bad_imp["settings"]["site_title"], "蜂鸟 Hummingbird");
+        assert_eq!(after_bad_imp["settings"]["ui_theme"], "matrix");
+
+        let mut ok_imp = exported;
+        ok_imp["settings"]["ui_theme"] = json!("editorial");
+        assert_eq!(settings_import(&state, &mk_ctx(ok_imp)).0, 200);
+        let (_, after_ok_imp, _) = site_public_get(&state);
+        assert_eq!(after_ok_imp["ui_theme"], "editorial");
+    }
+
+    #[test]
     fn message_replay_sends_and_writes_new_log() {
         let sender = Arc::new(FakeChannelSender::with_script(vec![FakeChannelSender::ok()]));
         let (_tmp, state) = test_state(sender.clone());
@@ -1448,13 +1618,134 @@ mod tests {
                 error: Some("err"),
                 cost_ms: 5,
                 retries: 0,
+                is_fallback: true,
             },
         );
         let (code, body, _) = messages_replay(&state, orig_id);
         assert_eq!(code, 200);
         assert_eq!(body["ok"], true);
-        assert!(body["log_id"].as_i64().unwrap() > orig_id);
+        let new_id = body["log_id"].as_i64().unwrap();
+        assert!(new_id > orig_id);
+        assert_eq!(push_log::get_message_detail(&state.db, new_id).unwrap()["is_fallback"], true);
         assert_eq!(sender.calls(), 1);
+    }
+
+    #[test]
+    fn tasks_test_bypasses_maintenance_skips_logs_and_falls_back_once() {
+        let sender = Arc::new(FakeChannelSender::with_script(vec![
+            FakeChannelSender::fail("primary down"),
+            FakeChannelSender::ok(),
+            FakeChannelSender::ok(),
+        ]));
+        let (_tmp, state) = test_state(sender.clone());
+        let c1 = channels_create(
+            &state,
+            &mk_ctx(json!({"type": "webhook", "name": "p1", "config": {"url": "http://127.0.0.1/p1"}})),
+        )
+        .1["id"]
+        .as_i64()
+        .unwrap();
+        let c2 = channels_create(
+            &state,
+            &mk_ctx(json!({"type": "webhook", "name": "f1", "config": {"url": "http://127.0.0.1/f1"}})),
+        )
+        .1["id"]
+        .as_i64()
+        .unwrap();
+        let c3 = channels_create(
+            &state,
+            &mk_ctx(json!({"type": "webhook", "name": "f2", "config": {"url": "http://127.0.0.1/f2"}})),
+        )
+        .1["id"]
+        .as_i64()
+        .unwrap();
+        let tpl_id = templates_create(
+            &state,
+            &mk_ctx(json!({"name": "t", "title_tpl": "T:{{host}}", "body_tpl": "B"})),
+        )
+        .1["id"]
+        .as_i64()
+        .unwrap();
+        task::create(
+            &state.db,
+            "ops",
+            &[task::BindingInput {
+                template_id: tpl_id,
+                channel_ids: vec![c1],
+                fallback_channel_ids: vec![c2, c3],
+            }],
+            None,
+            None,
+        )
+        .unwrap();
+        // 开启全局维护 drop 模式
+        assert_eq!(
+            settings_put(&state, &mk_ctx(json!({"maintenance_mode": "drop"}))).0,
+            200
+        );
+        let (code, body, _) = tasks_test(
+            &state,
+            1,
+            &mk_ctx(json!({"template_id": tpl_id, "variables": {"host": "pi-01"}})),
+        );
+        assert_eq!(code, 200);
+        let arr = body["results"].as_array().unwrap();
+        assert_eq!(arr.len(), 2); // 主失败 + 第一个备成功即停（不测 f2）
+        assert_eq!(arr[0]["fallback"], false);
+        assert_eq!(arr[0]["status"], "failed");
+        assert_eq!(arr[0]["title"], "T:pi-01");
+        assert_eq!(arr[1]["fallback"], true);
+        assert_eq!(arr[1]["status"], "ok");
+        assert_eq!(arr[1]["title"], "T:pi-01");
+        assert_eq!(sender.calls(), 2);
+
+        // 不写 push_logs，不污染统计
+        let logs_count: i64 = state.db.with_conn(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM push_logs", [], |r| r.get(0))
+                .unwrap()
+        });
+        assert_eq!(logs_count, 0);
+
+        // 核实 channels_list 7 日统计与 last_ok_at（含零记录渠道）
+        push_log::insert_standalone_log(
+            &state.db,
+            LogEntry {
+                task_id: 1,
+                template_id: tpl_id,
+                channel_id: c1,
+                title: "x",
+                body: "b",
+                ok: true,
+                via_proxy: false,
+                error: None,
+                cost_ms: 10,
+                retries: 0,
+                is_fallback: false,
+            },
+        );
+        push_log::insert_standalone_log(
+            &state.db,
+            LogEntry {
+                task_id: 1,
+                template_id: tpl_id,
+                channel_id: c1,
+                title: "y",
+                body: "b",
+                ok: false,
+                via_proxy: false,
+                error: Some("e"),
+                cost_ms: 10,
+                retries: 0,
+                is_fallback: false,
+            },
+        );
+        let (_, chs, _) = channels_list(&state);
+        assert_eq!(chs["channels"][0]["ok_7d"], 1);
+        assert_eq!(chs["channels"][0]["failed_7d"], 1);
+        assert!(chs["channels"][0]["last_ok_at"].is_string());
+        assert_eq!(chs["channels"][1]["ok_7d"], 0);
+        assert_eq!(chs["channels"][1]["failed_7d"], 0);
+        assert!(chs["channels"][1]["last_ok_at"].is_null());
     }
 
     #[test]

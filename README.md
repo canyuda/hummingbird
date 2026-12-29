@@ -8,7 +8,7 @@
 [![CI](https://github.com/canyuda/hummingbird/actions/workflows/build.yml/badge.svg)](https://github.com/canyuda/hummingbird/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Idle RSS](https://img.shields.io/badge/idle%20RSS-7.5_MB-2ea44f)
-![Single Binary](https://img.shields.io/badge/single%20binary-4.2_MB-blue)
+![Single Binary](https://img.shields.io/badge/single%20binary-4.4_MB-blue)
 
 **中文** · [English](README.en.md)
 
@@ -16,37 +16,43 @@
 
 ---
 
-蜂鸟是一个自托管的消息推送网关：一个 **4.2 MB**（Windows x64 `v0.3.2` 实测；macOS arm64 基线 3.0 MB）的单文件二进制（Web 管理台已内嵌），常驻内存基线约 **7.5 MB**（目标 `< 16 MB`），在树莓派 3B+（1 GB 内存）这样的小设备上稳跑。脚本、定时任务、监控系统只管调一个 HTTP 接口，模板渲染（`minijinja`）、告警降噪、全局维护模式、失联告警（Heartbeat）、13 渠道分发（含 Markdown / SMTP HTML / Webhook HMAC 签名与自定义头 / 限频 / 主备降级）、代理、队列与日志检索都交给它。
+蜂鸟是一个自托管的消息推送网关：一个 **4.4 MB**（Windows x64 `v0.4.0` 实测，含四套主题前端与本地字体；macOS arm64 基线 3.0 MB）的单文件二进制，常驻内存基线约 **7.5–10 MB**（目标 `< 16 MB`），在树莓派 3B+（1 GB 内存）这样的小设备上稳跑。脚本、定时任务、监控系统只管调一个 HTTP 接口，模板渲染（`minijinja`）、告警降噪、全局维护模式、失联告警（Heartbeat）、13 渠道分发（含 Markdown / SMTP HTML / Webhook HMAC 签名与自定义头 / 限频 / 主备降级）、代理、队列与日志检索都交给它。
 
-## 📸 界面预览
+## 📸 界面预览（内置四套可切换主题）
 
-![概览](docs/screenshots/03-概览.png)
+Web 管理台内置 **4 套布局与交互范式迥异的主题**，可在「设置 → 界面主题风格」点击卡片即时切换并持久化到 SQLite `settings.ui_theme`（未登录与首登改密页经公开 `GET /api/site` 与 `localStorage` 无闪烁同步；支持任意强调色并按相对亮度自动计算 `--hb-accent-fg` 对比度）：
+
+| A · 右抽屉流（`studio`，默认） | B · 工业硬件电传台（`hardware`） |
+|---|---|
+| ![Studio 主题](docs/screenshots/theme-studio.png) | ![Hardware 主题](docs/screenshots/theme-hardware.png) |
+| **C · 瑞士极简画册（`editorial`，独占 `⌘K`）** | **D · 暗夜高密双屏矩阵（`matrix`，58/42 双屏）** |
+| ![Editorial 主题](docs/screenshots/theme-editorial.png) | ![Matrix 主题](docs/screenshots/theme-matrix.png) |
 
 <details>
-<summary>更多截图（首登改密 / 渠道 / 渠道编辑弹窗 / 渠道测试 / 模板 / 任务 / 任务编辑（失败重试）/ 任务测试弹窗 / 日志 / 设置）</summary>
+<summary>更多截图（登录页 / 首登改密 / 设置页四主题选择器 / 渠道 / 渠道测试 / 渠道编辑抽屉 / 模板 / 任务 / 任务编辑抽屉（失败重试）/ 任务 token 弹窗 / 任务测试抽屉 / 日志，均为 Studio 主题）</summary>
 
 | | |
 |---|---|
-| ![首登强制改密](docs/screenshots/02-首登强制改密弹窗.png) | ![渠道列表](docs/screenshots/04-渠道列表.png) |
-| ![渠道测试](docs/screenshots/05-渠道测试toast.png) | ![渠道编辑弹窗](docs/screenshots/11-渠道编辑弹窗.png) |
+| ![登录页](docs/screenshots/01-登录页.png) | ![首登强制改密](docs/screenshots/02-首登强制改密弹窗.png) |
+| ![设置页（四主题选择器）](docs/screenshots/10-设置页.png) | ![渠道列表](docs/screenshots/04-渠道列表.png) |
+| ![渠道测试 toast](docs/screenshots/05-渠道测试toast.png) | ![渠道编辑抽屉](docs/screenshots/11-渠道编辑弹窗.png) |
 | ![模板页](docs/screenshots/06-模板页.png) | ![任务页](docs/screenshots/07-任务页.png) |
-| ![任务编辑弹窗（失败重试）](docs/screenshots/13-任务编辑弹窗-失败重试.png) | ![任务 token 弹窗](docs/screenshots/08-任务token弹窗.png) |
-| ![任务测试弹窗](docs/screenshots/12-任务测试弹窗.png) | ![推送日志](docs/screenshots/09-推送日志.png) |
-| ![设置页](docs/screenshots/10-设置页.png) | |
+| ![任务编辑抽屉（主备绑定 + 失败重试）](docs/screenshots/13-任务编辑弹窗-失败重试.png) | ![任务 token 弹窗](docs/screenshots/08-任务token弹窗.png) |
+| ![任务测试抽屉](docs/screenshots/12-任务测试弹窗.png) | ![推送日志](docs/screenshots/09-推送日志.png) |
 
 </details>
 
 ## ✨ 为什么是蜂鸟
 
 - 🧠 **超低常驻内存** —— 纯同步 Rust 栈（`tiny_http` + `ureq` + `rusqlite` + `minijinja` + 同步 `lettre`），仅维护 **1 条** Condvar 单定时线程，零 `tokio`/async 运行时
-- 📦 **4.2 MB 单二进制** —— 前端构建产物直接内嵌，`scp` 一个文件即完成部署
-- 🍓 **为小设备而生** —— 树莓派 3B+（1 GB）实测可跑，SQLite 单文件存储，支持 `VACUUM INTO` 文件流式在线热备份与配置 JSON 导入导出
+- 📦 **4.4 MB 单二进制** —— 内嵌四套主题 Vue 3 管理台与 4 款 SIL OFL 本地 `.woff2` 字体（零外链 CDN），`scp` 一个文件即完成部署
+- 🍓 **为小设备而生** —— 树莓派 3B+（1 GB）实测可跑，SQLite 单文件存储（`v3`），支持全平台零新依赖 `runtime.rss_bytes` 遥测、`VACUUM INTO` 文件流式在线热备份与配置 JSON 导入导出
 
 | 指标 | 目标 | 实测 |
 |---|---|---|
-| 常态空闲 RSS | < 16 MB | **7.5 MB**（macOS arm64 基线） |
-| 二进制体积（含内嵌前端） | < 20 MB（实务目标 ~7 MB） | **4.23 MB**（Windows x64 `v0.3.2` release） |
-| 单元测试 | — | **90/90** 通过（0 警告） |
+| 常态空闲 RSS | < 16 MB | **7.5 MB**（macOS arm64 基线）/ **8.2–10.4 MB**（Windows x64 `v0.4.0`） |
+| 二进制体积（含内嵌前端） | < 20 MB（实务目标 ~7 MB） | **4.38 MB**（4,596,736 bytes，Windows x64 `v0.4.0` release） |
+| 单元测试 | — | **99/99** 通过（0 警告） |
 | 跨平台 HTTP 集成测试 | — | **`tests/http_e2e.rs` 2/2** 通过（含并发 `503` 护栏） |
 
 ## 📮 支持的渠道（13 种）
@@ -238,7 +244,7 @@ hummingbird/
 
 ## 📚 更多文档
 
-- [设计文档](docs/自研消息网关设计文档.md)（v0.14）
+- [设计文档](docs/自研消息网关设计文档.md)（v0.15）
 - [部署指南](docs/自研消息网关部署指南.md)
 - [运行时默认与自启动](docs/自研消息网关运行时默认与自启动.md)
 

@@ -69,7 +69,15 @@ pub fn list(db: &Db) -> Vec<Value> {
             .prepare(
                 "SELECT h.id, h.name, h.enabled, h.token_prefix, h.task_id, tk.name,
                         h.template_id, tp.name, h.interval_secs, h.grace_secs,
-                        h.status, h.last_ping_at, h.last_alert_at, h.created_at, h.updated_at
+                        h.status, h.last_ping_at, h.last_alert_at, h.created_at, h.updated_at,
+                        CASE
+                            WHEN h.status = 'down' THEN MAX(
+                                0,
+                                CAST((julianday('now') - julianday(COALESCE(h.last_ping_at, h.created_at))) * 86400.0 AS INTEGER)
+                                - (h.interval_secs + h.grace_secs)
+                            )
+                            ELSE NULL
+                        END AS overdue_secs
                  FROM heartbeats h
                  LEFT JOIN tasks tk ON tk.id = h.task_id
                  LEFT JOIN templates tp ON tp.id = h.template_id
@@ -93,6 +101,7 @@ pub fn list(db: &Db) -> Vec<Value> {
                 "last_alert_at": r.get::<_, Option<String>>(12)?,
                 "created_at": r.get::<_, String>(13)?,
                 "updated_at": r.get::<_, String>(14)?,
+                "overdue_secs": r.get::<_, Option<i64>>(15)?,
             }))
         })
         .unwrap()
@@ -502,11 +511,15 @@ mod tests {
         .unwrap();
         let tok = issued.plaintext;
 
-        // 首次正常上报 → up
+        // pending 态 overdue_secs 为 null
+        assert!(list(&state.db)[0]["overdue_secs"].is_null());
+
+        // 首次正常上报 → up（overdue_secs 为 null）
         let (code, pbody, _) = ping(&state, &mk_req(&format!("/hb/{tok}"), Value::Null));
         assert_eq!(code, 200);
         assert_eq!(pbody["recovered"], false);
         assert_eq!(sender.calls(), 0);
+        assert!(list(&state.db)[0]["overdue_secs"].is_null());
 
         // 模拟超时 120s
         state.db.with_conn(|conn| {
@@ -518,15 +531,18 @@ mod tests {
         });
         assert_eq!(scan_overdue(&state), 1);
         assert_eq!(sender.calls(), 1);
+        let overdue = list(&state.db)[0]["overdue_secs"].as_i64().unwrap();
+        assert!(overdue >= 70, "expected overdue >= 70s, got {overdue}");
         // 连续第二次扫描不重复告警
         assert_eq!(scan_overdue(&state), 0);
         assert_eq!(sender.calls(), 1);
 
-        // 重新上报 → 触发 recovered 通知
+        // 重新上报 → 触发 recovered 通知，overdue_secs 回到 null
         let (code, rbody, _) = ping(&state, &mk_req(&format!("/hb/{tok}"), Value::Null));
         assert_eq!(code, 200);
         assert_eq!(rbody["recovered"], true);
         assert_eq!(sender.calls(), 2);
+        assert!(list(&state.db)[0]["overdue_secs"].is_null());
 
         let bodies: Vec<String> = state.db.with_conn(|conn| {
             conn.prepare("SELECT content_full FROM push_logs ORDER BY id")

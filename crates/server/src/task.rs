@@ -10,7 +10,7 @@ use crate::noise::TaskPolicy;
 use crate::retry::RetryPolicy;
 use rusqlite::{params, Transaction};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub struct Task {
     pub id: i64,
@@ -156,8 +156,26 @@ pub fn list(db: &Db) -> Vec<Value> {
             .flatten()
             .collect();
 
+        // 近 7 日按 task_id 聚合（命中 idx_push_logs_user_time 复合索引）
+        let stats_7d: HashMap<i64, (i64, i64)> = conn
+            .prepare(
+                "SELECT task_id, COUNT(*), COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0)
+                 FROM push_logs
+                 WHERE user_id = 1 AND task_id IS NOT NULL
+                   AND created_at >= date('now', '-6 days', 'start of day')
+                 GROUP BY task_id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))
+            .unwrap()
+            .flatten()
+            .collect();
+
         for task in tasks.iter_mut() {
             let task_id = task["id"].as_i64().unwrap();
+            let (total_7d, ok_7d) = stats_7d.get(&task_id).copied().unwrap_or((0, 0));
+            task["total_7d"] = json!(total_7d);
+            task["ok_7d"] = json!(ok_7d);
             let mut b = conn
                 .prepare(
                     "SELECT b.template_id, t.name, b.channel_ids_json, b.fallback_channel_ids_json
@@ -327,14 +345,26 @@ pub fn update(db: &Db, id: i64, patch: TaskUpdate<'_>) -> Result<(), TaskError> 
     db.with_tx(|tx| update_in_tx(tx, id, patch))
 }
 
-pub fn delete(db: &Db, id: i64) {
-    let _: Result<(), ()> = db.with_tx(|tx| {
+pub fn delete(db: &Db, id: i64) -> Result<(), TaskError> {
+    db.with_tx(|tx| {
+        let hb_refs: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM heartbeats WHERE task_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .expect("count heartbeat refs");
+        if hb_refs > 0 {
+            return Err(TaskError::Conflict(
+                "task is referenced by heartbeats; update or delete them first".into(),
+            ));
+        }
         tx.execute("DELETE FROM task_bindings WHERE task_id = ?1", params![id])
             .expect("delete task bindings");
         tx.execute("DELETE FROM tasks WHERE id = ?1", params![id])
             .expect("delete task");
         Ok(())
-    });
+    })
 }
 
 /// token 重生成：旧 token 立即失效（hash 被覆盖）
@@ -792,5 +822,49 @@ mod tests {
 
         // 原有两条绑定应完整保留
         assert!(resolve_binding(&tmp.db, 1, &t2.to_string(), false).is_ok());
+
+        // 被心跳引用时禁止删除任务（409 Conflict），解除心跳引用后才允许删除
+        assert!(matches!(delete(&tmp.db, 1), Err(TaskError::Conflict(_))));
+        tmp.db.with_conn(|conn| {
+            conn.execute("DELETE FROM heartbeats WHERE task_id = 1", []).unwrap();
+        });
+        assert!(delete(&tmp.db, 1).is_ok());
+    }
+
+    #[test]
+    fn list_reports_7d_totals_and_ok_counts() {
+        let tmp = TempDb::new("task-stats-7d");
+        let (t1, _t2, c1) = seed_refs(&tmp.db);
+        create(
+            &tmp.db,
+            "ops",
+            &[BindingInput { template_id: t1, channel_ids: vec![c1], fallback_channel_ids: vec![] }],
+            None,
+            None,
+        )
+        .unwrap();
+        tmp.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO push_logs (user_id, task_id, template_id, channel_id, status, created_at)
+                 VALUES (1, 1, ?1, ?2, 'ok', datetime('now'))",
+                params![t1, c1],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO push_logs (user_id, task_id, template_id, channel_id, status, created_at)
+                 VALUES (1, 1, ?1, ?2, 'failed', datetime('now', '-2 days'))",
+                params![t1, c1],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO push_logs (user_id, task_id, template_id, channel_id, status, created_at)
+                 VALUES (1, 1, ?1, ?2, 'ok', datetime('now', '-10 days'))",
+                params![t1, c1],
+            )
+            .unwrap();
+        });
+        let items = list(&tmp.db);
+        assert_eq!(items[0]["total_7d"], 2);
+        assert_eq!(items[0]["ok_7d"], 1);
     }
 }

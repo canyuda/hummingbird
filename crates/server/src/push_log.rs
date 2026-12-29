@@ -22,6 +22,7 @@ pub struct LogEntry<'a> {
     pub error: Option<&'a str>,
     pub cost_ms: u64,
     pub retries: i64,
+    pub is_fallback: bool,
 }
 
 fn content_brief(body: &str) -> String {
@@ -32,8 +33,8 @@ fn insert_log_row(conn: &Connection, batch_id: Option<i64>, entry: &LogEntry<'_>
     let brief = content_brief(entry.body);
     conn.execute(
         "INSERT INTO push_logs (user_id, task_id, template_id, batch_id, channel_id,
-                                title, content_brief, content_full, status, via_proxy, error, cost_ms, retries)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                title, content_brief, content_full, status, via_proxy, error, cost_ms, retries, is_fallback)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             entry.task_id,
             entry.template_id,
@@ -47,6 +48,7 @@ fn insert_log_row(conn: &Connection, batch_id: Option<i64>, entry: &LogEntry<'_>
             entry.error,
             entry.cost_ms as i64,
             entry.retries,
+            entry.is_fallback as i64,
         ],
     )
     .expect("insert push_log");
@@ -65,7 +67,7 @@ pub fn get_message_detail(db: &Db, id: i64) -> Option<Value> {
         conn.query_row(
             "SELECT p.id, p.batch_id, p.title, p.content_brief, p.content_full,
                     p.status, p.via_proxy, p.error, p.cost_ms, p.created_at,
-                    p.task_id, p.template_id, p.channel_id, t.name, c.name, p.retries
+                    p.task_id, p.template_id, p.channel_id, t.name, c.name, p.retries, p.is_fallback
              FROM push_logs p
              LEFT JOIN tasks t ON t.id = p.task_id
              LEFT JOIN channels c ON c.id = p.channel_id
@@ -93,6 +95,7 @@ pub fn get_message_detail(db: &Db, id: i64) -> Option<Value> {
                     "task": r.get::<_, Option<String>>(13)?,
                     "channel": r.get::<_, Option<String>>(14)?,
                     "retries": r.get::<_, i64>(15)?,
+                    "is_fallback": r.get::<_, i64>(16)? != 0,
                 }))
             },
         )
@@ -108,13 +111,14 @@ pub struct ReplaySource {
     pub title: String,
     pub content: String,
     pub format: MessageFormat,
+    pub is_fallback: bool,
 }
 
 pub fn load_replay_source(db: &Db, id: i64) -> Option<ReplaySource> {
     db.with_conn(|conn| {
         conn.query_row(
             "SELECT p.task_id, p.template_id, p.channel_id, p.title, p.content_brief, p.content_full,
-                    COALESCE(t.format, 'text')
+                    COALESCE(t.format, 'text'), p.is_fallback
              FROM push_logs p
              LEFT JOIN templates t ON t.id = p.template_id
              WHERE p.id = ?1",
@@ -130,6 +134,7 @@ pub fn load_replay_source(db: &Db, id: i64) -> Option<ReplaySource> {
                     title: r.get(3)?,
                     content: if full.is_empty() { brief } else { full },
                     format: MessageFormat::from_stored(&fmt),
+                    is_fallback: r.get::<_, i64>(7)? != 0,
                 })
             },
         )
@@ -283,20 +288,27 @@ pub fn list_messages(db: &Db, query: &str) -> Value {
          LEFT JOIN channels c ON c.id = p.channel_id
          WHERE p.user_id = 1{where_sql}"
     );
-    let count_sql = format!("SELECT COUNT(*) {from_where}");
+    let count_sql = format!(
+        "SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN p.status = 'ok' THEN 1 ELSE 0 END), 0),
+                COALESCE(CAST(ROUND(AVG(p.cost_ms)) AS INTEGER), 0)
+         {from_where}"
+    );
     let list_sql = format!(
         "SELECT p.id, p.batch_id, p.title, p.content_brief, p.status, p.via_proxy, p.error,
                 p.cost_ms, p.created_at, p.task_id, p.template_id, p.channel_id,
-                t.name, c.name, p.retries
+                t.name, c.name, p.retries, p.is_fallback
          {from_where}
          ORDER BY p.id DESC LIMIT 50 OFFSET {}",
         (page - 1) * 50
     );
 
     db.with_conn(|conn| {
-        let total: i64 = conn
-            .query_row(&count_sql, rusqlite::params_from_iter(args.iter()), |r| r.get(0))
-            .unwrap_or(0);
+        let (total, ok_count, avg_cost_ms): (i64, i64, i64) = conn
+            .query_row(&count_sql, rusqlite::params_from_iter(args.iter()), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap_or((0, 0, 0));
         let mut stmt = conn.prepare(&list_sql).unwrap();
         let rows: Vec<Value> = stmt
             .query_map(rusqlite::params_from_iter(args.iter()), |r| {
@@ -310,22 +322,157 @@ pub fn list_messages(db: &Db, query: &str) -> Value {
                     "error": r.get::<_, Option<String>>(6)?,
                     "cost_ms": r.get::<_, i64>(7)?,
                     "created_at": r.get::<_, String>(8)?,
+                    "task_id": r.get::<_, Option<i64>>(9)?,
                     "task": r.get::<_, Option<String>>(12)?,
                     "template_id": r.get::<_, Option<i64>>(10)?,
+                    "channel_id": r.get::<_, Option<i64>>(11)?,
                     "channel": r.get::<_, Option<String>>(13)?,
                     "retries": r.get::<_, i64>(14)?,
+                    "is_fallback": r.get::<_, i64>(15)? != 0,
                 }))
             })
             .unwrap()
             .flatten()
             .collect();
-        json!({"messages": rows, "total": total, "page": page})
+        json!({
+            "messages": rows,
+            "total": total,
+            "ok_count": ok_count,
+            "avg_cost_ms": avg_cost_ms,
+            "page": page
+        })
     })
 }
 
-/// 概览统计（UTC 口径）：今日总数/成功/失败、近 7 天逐日与渠道分布 TOP8、待重试与失联计数
+pub const RSS_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 零新增依赖跨平台采集当前进程常驻内存（字节）：Linux/Windows/macOS 返回真实值，其余平台返回 None
+fn current_rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb * 1024);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn K32GetProcessMemoryInfo(
+                process: isize,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        let mut pmc = std::mem::MaybeUninit::<ProcessMemoryCounters>::zeroed();
+        let cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+        unsafe {
+            let proc_handle = GetCurrentProcess();
+            if K32GetProcessMemoryInfo(proc_handle, pmc.as_mut_ptr(), cb) != 0 {
+                let val = pmc.assume_init().working_set_size as u64;
+                if val > 0 {
+                    return Some(val);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        struct MachTaskBasicInfo {
+            virtual_size: u64,
+            resident_size: u64,
+            resident_size_max: u64,
+            user_time: [u32; 2],
+            system_time: [u32; 2],
+            policy: i32,
+            suspend_count: i32,
+        }
+        const MACH_TASK_BASIC_INFO: u32 = 20;
+        extern "C" {
+            static mach_task_self_: u32;
+            fn task_info(
+                target_task: u32,
+                flavor: u32,
+                task_info_out: *mut MachTaskBasicInfo,
+                task_info_out_cnt: *mut u32,
+            ) -> i32;
+        }
+        let mut info = std::mem::MaybeUninit::<MachTaskBasicInfo>::zeroed();
+        let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+        unsafe {
+            if task_info(mach_task_self_, MACH_TASK_BASIC_INFO, info.as_mut_ptr(), &mut count) == 0 {
+                let val = info.assume_init().resident_size;
+                if val > 0 {
+                    return Some(val);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+fn collect_runtime(db_path: &str, schema_version: i32, started_at: Option<std::time::Instant>) -> Value {
+    let db_bytes: u64 = if db_path.is_empty() || db_path == ":memory:" {
+        0
+    } else {
+        let main_len = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+        let wal_len = std::fs::metadata(format!("{db_path}-wal")).map(|m| m.len()).unwrap_or(0);
+        main_len + wal_len
+    };
+    let binary_bytes: u64 = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let uptime_secs = started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "schema_version": schema_version,
+        "uptime_secs": uptime_secs,
+        "db_bytes": db_bytes,
+        "binary_bytes": binary_bytes,
+        "rss_bytes": current_rss_bytes(),
+        "rss_budget_bytes": RSS_BUDGET_BYTES,
+    })
+}
+
+/// 概览统计（兼容旧签名，默认从 SQLite 连接读取路径）
 pub fn overview(db: &Db) -> Value {
-    db.with_conn(|conn| {
+    overview_with_runtime(db, None, None)
+}
+
+/// 概览统计（UTC 口径）：含 templates/logs_total 与零新增依赖 runtime 运行时遥测
+pub fn overview_with_runtime(
+    db: &Db,
+    db_path: Option<&str>,
+    started_at: Option<std::time::Instant>,
+) -> Value {
+    let (mut payload, resolved_db_path, schema_version) = db.with_conn(|conn| {
         let (total, ok): (i64, i64) = conn
             .query_row(
                 "SELECT COUNT(*), SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END)
@@ -336,7 +483,12 @@ pub fn overview(db: &Db) -> Value {
             .unwrap();
         let channels: i64 =
             conn.query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0)).unwrap();
+        let templates: i64 =
+            conn.query_row("SELECT COUNT(*) FROM templates", [], |r| r.get(0)).unwrap();
         let tasks: i64 = conn.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0)).unwrap();
+        let logs_total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM push_logs WHERE user_id = 1", [], |r| r.get(0))
+            .unwrap();
         let pending_retries = crate::queue::depth_in_conn(conn).total();
         let (heartbeats_total, heartbeats_down): (i64, i64) = conn
             .query_row(
@@ -346,6 +498,13 @@ pub fn overview(db: &Db) -> Value {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
+        let schema_version: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap_or(crate::db::CURRENT_SCHEMA_VERSION);
+        let resolved_db_path = db_path
+            .map(str::to_string)
+            .or_else(|| conn.path().map(str::to_string))
+            .unwrap_or_default();
 
         let mut days7 = Vec::new();
         {
@@ -391,19 +550,28 @@ pub fn overview(db: &Db) -> Value {
             }
         }
 
-        json!({
-            "today_total": total,
-            "today_ok": ok,
-            "today_failed": total - ok,
-            "channels": channels,
-            "tasks": tasks,
-            "days7": days7,
-            "channels7": channels7,
-            "pending_retries": pending_retries,
-            "heartbeats_total": heartbeats_total,
-            "heartbeats_down": heartbeats_down,
-        })
-    })
+        (
+            json!({
+                "today_total": total,
+                "today_ok": ok,
+                "today_failed": total - ok,
+                "channels": channels,
+                "templates": templates,
+                "tasks": tasks,
+                "logs_total": logs_total,
+                "days7": days7,
+                "channels7": channels7,
+                "pending_retries": pending_retries,
+                "heartbeats_total": heartbeats_total,
+                "heartbeats_down": heartbeats_down,
+            }),
+            resolved_db_path,
+            schema_version,
+        )
+    });
+    // 锁外读取文件系统与进程内存，避免在 SQLite Mutex 内做 IO/FFI
+    payload["runtime"] = collect_runtime(&resolved_db_path, schema_version, started_at);
+    payload
 }
 
 #[cfg(test)]
@@ -423,6 +591,7 @@ mod tests {
             error,
             cost_ms: 12,
             retries,
+            is_fallback: false,
         }
     }
 
@@ -529,6 +698,7 @@ mod tests {
                 error: Some("upstream timeout"),
                 cost_ms: 45,
                 retries: 1,
+                is_fallback: false,
             },
         );
         let detail = get_message_detail(&tmp.db, id).expect("detail should exist");
@@ -574,6 +744,7 @@ mod tests {
                 error: Some("timeout 504"),
                 cost_ms: 10,
                 retries: 0,
+                is_fallback: false,
             },
         );
         insert_standalone_log(
@@ -589,6 +760,7 @@ mod tests {
                 error: None,
                 cost_ms: 3,
                 retries: 0,
+                is_fallback: false,
             },
         );
         // 含通配符字面量 % 的检索必须被转义
@@ -643,5 +815,80 @@ mod tests {
         let ov = overview(&tmp.db);
         assert_eq!(ov["heartbeats_total"], 2);
         assert_eq!(ov["heartbeats_down"], 1);
+    }
+
+    #[test]
+    fn list_messages_aggregates_fallback_and_overview_runtime() {
+        let tmp = TempDb::new("push-log-agg-runtime");
+        tmp.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO templates (user_id, name, title_tpl, body_tpl) VALUES (1, 't1', 'T', 'B')",
+                [],
+            )
+            .unwrap();
+        });
+        insert_standalone_log(
+            &tmp.db,
+            LogEntry {
+                task_id: 7,
+                template_id: 1,
+                channel_id: 10,
+                title: "pri-ok",
+                body: "b",
+                ok: true,
+                via_proxy: false,
+                error: None,
+                cost_ms: 20,
+                retries: 0,
+                is_fallback: false,
+            },
+        );
+        let fb_id = insert_standalone_log(
+            &tmp.db,
+            LogEntry {
+                task_id: 7,
+                template_id: 1,
+                channel_id: 11,
+                title: "fb-fail",
+                body: "b",
+                ok: false,
+                via_proxy: false,
+                error: Some("err"),
+                cost_ms: 40,
+                retries: 1,
+                is_fallback: true,
+            },
+        );
+
+        let all = list_messages(&tmp.db, "page=1");
+        assert_eq!(all["total"], 2);
+        assert_eq!(all["ok_count"], 1);
+        assert_eq!(all["avg_cost_ms"], 30);
+        assert_eq!(all["messages"][0]["is_fallback"], true);
+        assert_eq!(all["messages"][0]["task_id"], 7);
+        assert_eq!(all["messages"][0]["channel_id"], 11);
+        assert_eq!(all["messages"][1]["is_fallback"], false);
+
+        let empty = list_messages(&tmp.db, "q=no-such-row");
+        assert_eq!(empty["total"], 0);
+        assert_eq!(empty["ok_count"], 0);
+        assert_eq!(empty["avg_cost_ms"], 0);
+
+        assert_eq!(get_message_detail(&tmp.db, fb_id).unwrap()["is_fallback"], true);
+        assert!(load_replay_source(&tmp.db, fb_id).unwrap().is_fallback);
+
+        let db_path = tmp.db.with_conn(|c| c.path().unwrap_or("").to_string());
+        let ov = overview_with_runtime(&tmp.db, Some(&db_path), Some(std::time::Instant::now()));
+        assert_eq!(ov["templates"], 1);
+        assert_eq!(ov["logs_total"], 2);
+        assert_eq!(ov["runtime"]["schema_version"], crate::db::CURRENT_SCHEMA_VERSION);
+        assert_eq!(ov["runtime"]["rss_budget_bytes"], RSS_BUDGET_BYTES);
+        assert!(ov["runtime"]["binary_bytes"].as_u64().unwrap() > 0);
+        assert!(ov["runtime"]["db_bytes"].as_u64().unwrap() > 0);
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        assert!(
+            ov["runtime"]["rss_bytes"].as_u64().unwrap() > 0,
+            "expected positive rss_bytes on supported OS"
+        );
     }
 }

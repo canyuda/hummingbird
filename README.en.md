@@ -8,7 +8,7 @@
 [![CI](https://github.com/canyuda/hummingbird/actions/workflows/build.yml/badge.svg)](https://github.com/canyuda/hummingbird/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Idle RSS](https://img.shields.io/badge/idle%20RSS-7.5_MB-2ea44f)
-![Single Binary](https://img.shields.io/badge/single%20binary-4.2_MB-blue)
+![Single Binary](https://img.shields.io/badge/single%20binary-4.4_MB-blue)
 
 [中文](README.md) · **English**
 
@@ -16,37 +16,43 @@
 
 ---
 
-Hummingbird is a self-hosted notification gateway: a **4.2 MB** (Windows x64 `v0.3.2` measured; macOS arm64 baseline 3.0 MB) single binary (Web console embedded) that idles around **7.5 MB** RSS (budget `< 16 MB`) and runs comfortably on tiny boxes like a Raspberry Pi 3B+ (1 GB). Your scripts, cron jobs and monitors call one HTTP endpoint — `minijinja` templating, alert noise control, global maintenance mode, dead-man's-switch Heartbeats, 13-channel fan-out (with Markdown / SMTP HTML / webhook HMAC signing & custom headers / rate limiting / fallback), proxying, queue management and log search are all handled for you.
+Hummingbird is a self-hosted notification gateway: a **4.4 MB** (Windows x64 `v0.4.0` measured, with 4 embedded console themes and local fonts; macOS arm64 baseline 3.0 MB) single binary that idles around **7.5–10 MB** RSS (budget `< 16 MB`) and runs comfortably on tiny boxes like a Raspberry Pi 3B+ (1 GB). Your scripts, cron jobs and monitors call one HTTP endpoint — `minijinja` templating, alert noise control, global maintenance mode, dead-man's-switch Heartbeats, 13-channel fan-out (with Markdown / SMTP HTML / webhook HMAC signing & custom headers / rate limiting / fallback), proxying, queue management and log search are all handled for you.
 
-## 📸 Screenshots
+## 📸 Screenshots (4 Built-in Switchable Themes)
 
-![Overview](docs/screenshots/03-概览.png)
+The Web console ships with **4 distinct layout and interaction themes**. Click any card under **Settings → Interface Theme** to switch instantly and persist to SQLite `settings.ui_theme` (login & forced password change stay in sync via public `GET /api/site` and `localStorage` pre-paint; custom accents automatically compute high-contrast `--hb-accent-fg` foreground ink):
+
+| A · Studio (`studio`, default) | B · Hardware (`hardware`) |
+|---|---|
+| ![Studio theme](docs/screenshots/theme-studio.png) | ![Hardware theme](docs/screenshots/theme-hardware.png) |
+| **C · Editorial (`editorial`, exclusive `⌘K`)** | **D · Matrix (`matrix`, 58/42 split-pane)** |
+| ![Editorial theme](docs/screenshots/theme-editorial.png) | ![Matrix theme](docs/screenshots/theme-matrix.png) |
 
 <details>
-<summary>More screenshots (password change / channels / channel modal / channel test / templates / tasks / task edit modal with retry / task test modal / logs / settings)</summary>
+<summary>More screenshots (login / password change / Settings theme picker / channels / channel test / channel drawer / templates / tasks / task drawer with retry / task token / task test drawer / logs — Studio theme)</summary>
 
 | | |
 |---|---|
-| ![Forced password change](docs/screenshots/02-首登强制改密弹窗.png) | ![Channels](docs/screenshots/04-渠道列表.png) |
-| ![Channel test](docs/screenshots/05-渠道测试toast.png) | ![Channel modal](docs/screenshots/11-渠道编辑弹窗.png) |
+| ![Login](docs/screenshots/01-登录页.png) | ![Forced password change](docs/screenshots/02-首登强制改密弹窗.png) |
+| ![Settings (theme picker)](docs/screenshots/10-设置页.png) | ![Channels](docs/screenshots/04-渠道列表.png) |
+| ![Channel test toast](docs/screenshots/05-渠道测试toast.png) | ![Channel edit drawer](docs/screenshots/11-渠道编辑弹窗.png) |
 | ![Templates](docs/screenshots/06-模板页.png) | ![Tasks](docs/screenshots/07-任务页.png) |
-| ![Task edit modal with retry](docs/screenshots/13-任务编辑弹窗-失败重试.png) | ![Task token](docs/screenshots/08-任务token弹窗.png) |
-| ![Task test modal](docs/screenshots/12-任务测试弹窗.png) | ![Push logs](docs/screenshots/09-推送日志.png) |
-| ![Settings](docs/screenshots/10-设置页.png) | |
+| ![Task edit drawer (bindings + retry)](docs/screenshots/13-任务编辑弹窗-失败重试.png) | ![Task token](docs/screenshots/08-任务token弹窗.png) |
+| ![Task test drawer](docs/screenshots/12-任务测试弹窗.png) | ![Push logs](docs/screenshots/09-推送日志.png) |
 
 </details>
 
 ## ✨ Why Hummingbird
 
 - 🧠 **Tiny memory footprint** — pure synchronous Rust stack (`tiny_http` + `ureq` + `rusqlite` + `minijinja` + sync `lettre`), at most **1** Condvar timer thread, zero `tokio`/async runtime
-- 📦 **4.2 MB single binary** — the frontend build is embedded; deploy by copying one file
-- 🍓 **Built for small devices** — verified on a Raspberry Pi 3B+ (1 GB), single-file SQLite storage with streaming online `VACUUM INTO` hot backup and JSON config export/import
+- 📦 **4.4 MB single binary** — embeds the 4-theme Vue 3 console plus 4 SIL OFL variable `.woff2` fonts (zero external CDNs); deploy by copying one file
+- 🍓 **Built for small devices** — verified on a Raspberry Pi 3B+ (1 GB), single-file SQLite (`v3`) storage with zero-dependency cross-platform `runtime.rss_bytes` telemetry, streaming online `VACUUM INTO` hot backup and JSON config export/import
 
 | Metric | Target | Measured |
 |---|---|---|
-| Idle RSS | < 16 MB | **7.5 MB** (macOS arm64 baseline) |
-| Binary size (frontend embedded) | < 20 MB (~7 MB practical target) | **4.23 MB** (Windows x64 `v0.3.2` release) |
-| Unit tests | — | **90/90** passed (0 warnings) |
+| Idle RSS | < 16 MB | **7.5 MB** (macOS arm64 baseline) / **8.2–10.4 MB** (Windows x64 `v0.4.0`) |
+| Binary size (frontend embedded) | < 20 MB (~7 MB practical target) | **4.38 MB** (4,596,736 bytes, Windows x64 `v0.4.0` release) |
+| Unit tests | — | **99/99** passed (0 warnings) |
 | Cross-platform HTTP E2E | — | **`tests/http_e2e.rs` 2/2** passed (incl. `503` concurrency cap) |
 
 ## 📮 Supported Channels (13)
@@ -238,7 +244,7 @@ hummingbird/
 
 ## 📚 Documentation (Chinese)
 
-- [Design document](docs/自研消息网关设计文档.md) (v0.14)
+- [Design document](docs/自研消息网关设计文档.md) (v0.15)
 - [Deployment guide](docs/自研消息网关部署指南.md)
 - [Runtime defaults & autostart](docs/自研消息网关运行时默认与自启动.md)
 

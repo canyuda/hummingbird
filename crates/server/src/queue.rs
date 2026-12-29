@@ -81,6 +81,7 @@ pub fn utc_after_duration(wait: Duration) -> String {
         .to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn enqueue_retry(
     db: &Db,
     task_id: i64,
@@ -89,13 +90,14 @@ pub fn enqueue_retry(
     msg: &OutMessage,
     error: Option<&str>,
     retry: &RetryPolicy,
+    is_fallback: bool,
 ) {
     let wait = retry::ms_modifier(retry::backoff_ms(retry.base_ms, 1));
     db.with_conn(|conn| {
         conn.execute(
             "INSERT INTO retry_queue (task_id, template_id, channel_id, title, body,
-                                      attempts, max_retries, base_ms, next_retry_at, last_error, kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, datetime('now', ?8), ?9, ?10)",
+                                      attempts, max_retries, base_ms, next_retry_at, last_error, kind, is_fallback)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, datetime('now', ?8), ?9, ?10, ?11)",
             params![
                 task_id,
                 template_id,
@@ -107,6 +109,7 @@ pub fn enqueue_retry(
                 wait,
                 error,
                 QueueKind::Retry.as_str(),
+                is_fallback as i64,
             ],
         )
         .expect("enqueue retry");
@@ -123,6 +126,7 @@ pub fn enqueue_deferred(
     next_retry_at_utc: &str,
     reason: &str,
     retry: &RetryPolicy,
+    is_fallback: bool,
 ) {
     let max_retries = if retry.active() && retry.is_async() {
         retry.max as i64
@@ -132,8 +136,8 @@ pub fn enqueue_deferred(
     db.with_conn(|conn| {
         conn.execute(
             "INSERT INTO retry_queue (task_id, template_id, channel_id, title, body,
-                                      attempts, max_retries, base_ms, next_retry_at, last_error, kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10)",
+                                      attempts, max_retries, base_ms, next_retry_at, last_error, kind, is_fallback)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 task_id,
                 template_id,
@@ -145,6 +149,7 @@ pub fn enqueue_deferred(
                 next_retry_at_utc,
                 reason,
                 QueueKind::Deferred.as_str(),
+                is_fallback as i64,
             ],
         )
         .expect("enqueue deferred");
@@ -169,6 +174,7 @@ pub fn enqueue_maintenance_deferred(
         next_retry_at_utc,
         MAINTENANCE_DEFERRED_TAG,
         retry,
+        false,
     );
 }
 
@@ -182,14 +188,16 @@ pub fn release_maintenance_deferred_in_tx(tx: &Transaction<'_>) -> usize {
     .expect("release maintenance deferred rows")
 }
 
-/// 列出待重试与延迟队列条目（GET /api/queue）
+/// 列出待重试与延迟队列条目（GET /api/queue）：补充 body 与服务端计算的 paused 暂停态
 pub fn list(db: &Db) -> Value {
+    // 必须先于 with_conn 读取维护窗口，避免非重入 Mutex 死锁
+    let paused = MaintenanceWindow::load(db).is_active_at(chrono::Utc::now());
     db.with_conn(|conn| {
         let mut stmt = conn
             .prepare(
                 "SELECT q.id, q.task_id, t.name, q.template_id, q.channel_id, c.name,
-                        q.kind, q.title, q.attempts, q.max_retries, q.next_retry_at,
-                        q.last_error, q.created_at
+                        q.kind, q.title, q.body, q.attempts, q.max_retries, q.next_retry_at,
+                        q.last_error, q.created_at, q.is_fallback
                  FROM retry_queue q
                  LEFT JOIN tasks t ON t.id = q.task_id
                  LEFT JOIN channels c ON c.id = q.channel_id
@@ -207,17 +215,19 @@ pub fn list(db: &Db) -> Value {
                     "channel_name": r.get::<_, Option<String>>(5)?,
                     "kind": r.get::<_, String>(6)?,
                     "title": r.get::<_, String>(7)?,
-                    "attempts": r.get::<_, i64>(8)?,
-                    "max_retries": r.get::<_, i64>(9)?,
-                    "next_retry_at": r.get::<_, String>(10)?,
-                    "last_error": r.get::<_, Option<String>>(11)?,
-                    "created_at": r.get::<_, String>(12)?,
+                    "body": r.get::<_, String>(8)?,
+                    "attempts": r.get::<_, i64>(9)?,
+                    "max_retries": r.get::<_, i64>(10)?,
+                    "next_retry_at": r.get::<_, String>(11)?,
+                    "last_error": r.get::<_, Option<String>>(12)?,
+                    "created_at": r.get::<_, String>(13)?,
+                    "is_fallback": r.get::<_, i64>(14)? != 0,
                 }))
             })
             .unwrap()
             .flatten()
             .collect();
-        json!({"items": items, "total": items.len()})
+        json!({"items": items, "total": items.len(), "paused": paused})
     })
 }
 
@@ -289,6 +299,7 @@ struct DueRow {
     base_ms: i64,
     next_retry_at: String,
     kind: QueueKind,
+    is_fallback: bool,
     format: MessageFormat,
 }
 
@@ -312,10 +323,10 @@ pub fn drain(state: &Arc<AppState>) -> usize {
     let mut processed = 0usize;
 
     // 1) 过期清扫：retry 1h 过期窗，deferred 24h 过期窗
-    let expired: Vec<(i64, i64, i64, i64, String, String, i64, String)> =
+    let expired: Vec<(i64, i64, i64, i64, String, String, i64, String, bool)> =
         state.db.with_conn(|conn| {
             conn.prepare(
-                "SELECT id, task_id, template_id, channel_id, title, body, attempts, kind
+                "SELECT id, task_id, template_id, channel_id, title, body, attempts, kind, is_fallback
                  FROM retry_queue
                  WHERE (kind = ?1 AND created_at < datetime('now', ?2))
                     OR (kind = ?3 AND created_at < datetime('now', ?4))",
@@ -339,6 +350,7 @@ pub fn drain(state: &Arc<AppState>) -> usize {
                                 r.get(5)?,
                                 r.get(6)?,
                                 r.get(7)?,
+                                r.get::<_, i64>(8)? != 0,
                             ))
                         },
                     )?
@@ -348,7 +360,7 @@ pub fn drain(state: &Arc<AppState>) -> usize {
             })
             .unwrap_or_default()
         });
-    for (id, task_id, template_id, channel_id, title, body, attempts, kind) in expired {
+    for (id, task_id, template_id, channel_id, title, body, attempts, kind, is_fallback) in expired {
         finalize_queue_item(
             &state.db,
             id,
@@ -363,6 +375,7 @@ pub fn drain(state: &Arc<AppState>) -> usize {
                 error: Some("retry expired"),
                 cost_ms: 0,
                 retries: retry::expired_retries(attempts),
+                is_fallback,
             },
         );
         processed += 1;
@@ -374,7 +387,7 @@ pub fn drain(state: &Arc<AppState>) -> usize {
         conn.prepare(
             "SELECT q.id, q.task_id, q.template_id, q.channel_id, q.title, q.body,
                     q.attempts, q.max_retries, q.base_ms, q.next_retry_at, q.kind,
-                    COALESCE(tp.format, 'text')
+                    q.is_fallback, COALESCE(tp.format, 'text')
              FROM retry_queue q
              JOIN tasks t ON t.id = q.task_id
              LEFT JOIN templates tp ON tp.id = q.template_id
@@ -385,7 +398,7 @@ pub fn drain(state: &Arc<AppState>) -> usize {
             let rows: Vec<DueRow> = stmt
                 .query_map(params![DRAIN_BATCH as i64], |r| {
                     let kind_str: String = r.get(10)?;
-                    let fmt_str: String = r.get(11)?;
+                    let fmt_str: String = r.get(12)?;
                     Ok(DueRow {
                         id: r.get(0)?,
                         task_id: r.get(1)?,
@@ -398,6 +411,7 @@ pub fn drain(state: &Arc<AppState>) -> usize {
                         base_ms: r.get(8)?,
                         next_retry_at: r.get(9)?,
                         kind: QueueKind::from_stored(&kind_str),
+                        is_fallback: r.get::<_, i64>(11)? != 0,
                         format: MessageFormat::from_stored(&fmt_str),
                     })
                 })?
@@ -424,6 +438,7 @@ pub fn drain(state: &Arc<AppState>) -> usize {
                     error: Some(delivery::MISSING_CHANNEL_ERR),
                     cost_ms: 0,
                     retries: retry::expired_retries(row.attempts),
+                    is_fallback: row.is_fallback,
                 },
             );
             processed += 1;
@@ -487,6 +502,7 @@ pub fn drain(state: &Arc<AppState>) -> usize {
                     error: None,
                     cost_ms: receipt.cost_ms,
                     retries: (attempts_now - 1) as i64,
+                    is_fallback: row.is_fallback,
                 },
             );
             log::info!(
@@ -513,6 +529,7 @@ pub fn drain(state: &Arc<AppState>) -> usize {
                     error: receipt.error.as_deref(),
                     cost_ms: receipt.cost_ms,
                     retries: 0,
+                    is_fallback: row.is_fallback,
                 },
             );
             continue;
@@ -540,6 +557,7 @@ pub fn drain(state: &Arc<AppState>) -> usize {
                         error: receipt.error.as_deref(),
                         cost_ms: receipt.cost_ms,
                         retries: retries as i64,
+                        is_fallback: row.is_fallback,
                     },
                 );
                 log::warn!("queue {}: exhausted after {attempts_now} attempts", row.id);
@@ -651,6 +669,7 @@ mod tests {
                 mode: RetryMode::Async,
                 base_ms: 100,
             },
+            false,
         );
         let is_future: i64 = state.db.with_conn(|conn| {
             conn.query_row("SELECT next_retry_at > created_at FROM retry_queue", [], |r| r.get(0))
@@ -856,5 +875,55 @@ mod tests {
         assert_eq!(sender.calls(), 1);
         assert_eq!(queue_count(&state), 0);
         assert_eq!(log_rows(&state)[0].0, "ok");
+    }
+
+    #[test]
+    fn list_includes_body_paused_and_drain_preserves_is_fallback() {
+        let sender = Arc::new(FakeChannelSender::with_script(vec![FakeChannelSender::ok()]));
+        let (_tmp, state) = test_state(sender);
+        let (tpl, cid) = seed(&state);
+        enqueue_deferred(
+            &state.db,
+            1,
+            tpl,
+            cid,
+            &OutMessage::text("fb-q-title", "fb-q-body-full"),
+            "2020-01-01 00:00:00",
+            "rate limited, deferred",
+            &RetryPolicy::default(),
+            true,
+        );
+        let listed = list(&state.db);
+        assert_eq!(listed["paused"], false);
+        assert_eq!(listed["items"][0]["body"], "fb-q-body-full");
+        assert_eq!(listed["items"][0]["is_fallback"], true);
+
+        // 维护开启时 paused = true
+        state.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('maintenance_mode', 'defer'), ('maintenance_until', '')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .unwrap();
+        });
+        assert_eq!(list(&state.db)["paused"], true);
+
+        // 关闭维护后出队，push_logs 保留 is_fallback = 1
+        state.db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE settings SET value = 'off' WHERE key = 'maintenance_mode'",
+                [],
+            )
+            .unwrap();
+        });
+        assert_eq!(drain(&state), 1);
+        let fb_flag: i64 = state.db.with_conn(|conn| {
+            conn.query_row("SELECT is_fallback FROM push_logs WHERE title = 'fb-q-title'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        });
+        assert_eq!(fb_flag, 1);
     }
 }

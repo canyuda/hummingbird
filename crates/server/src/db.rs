@@ -5,7 +5,10 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::sync::Mutex;
 
 /// 当前代码支持的最高数据库 schema 版本（PRAGMA user_version）
-const CURRENT_SCHEMA_VERSION: i32 = 2;
+pub const CURRENT_SCHEMA_VERSION: i32 = 3;
+/// 默认界面主题与允许白名单（与前端 4 套外壳严格一致）
+pub const DEFAULT_UI_THEME: &str = "studio";
+pub const ALLOWED_UI_THEMES: &[&str] = &["studio", "hardware", "editorial", "matrix"];
 
 /// 判定 SQLite 错误是否为约束冲突（UNIQUE / FOREIGN KEY 等 ConstraintViolation）
 pub fn is_constraint_err(e: &rusqlite::Error) -> bool {
@@ -148,6 +151,7 @@ CREATE TABLE IF NOT EXISTS push_logs (
     error         TEXT,
     cost_ms       INTEGER NOT NULL DEFAULT 0,
     retries       INTEGER NOT NULL DEFAULT 0,
+    is_fallback   INTEGER NOT NULL DEFAULT 0,
     created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_push_logs_user_time ON push_logs (user_id, created_at DESC);
@@ -176,6 +180,7 @@ CREATE TABLE IF NOT EXISTS retry_queue (
     next_retry_at TEXT NOT NULL,
     last_error    TEXT,
     kind          TEXT NOT NULL DEFAULT 'retry',
+    is_fallback   INTEGER NOT NULL DEFAULT 0,
     created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_retry_queue_due ON retry_queue (next_retry_at);
@@ -309,6 +314,8 @@ fn apply_schema_and_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("apply retry_queue schema: {e}"))?;
         tx.execute_batch(HEARTBEATS_DDL)
             .map_err(|e| format!("apply heartbeats schema: {e}"))?;
+        seed_default_ui_theme(&tx)
+            .map_err(|e| format!("seed default ui_theme: {e}"))?;
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
             .map_err(|e| format!("set user_version: {e}"))?;
         tx.commit().map_err(|e| format!("commit base schema: {e}"))?;
@@ -326,9 +333,14 @@ fn apply_schema_and_migrations(conn: &mut Connection) -> Result<(), String> {
         tx.pragma_update(None, "user_version", 2)
             .map_err(|e| format!("set user_version=2: {e}"))?;
     }
-    // 未来新增 v3+ 迁移时：
-    // 1. 将 CURRENT_SCHEMA_VERSION 递增到 3；
-    // 2. 在此处追加 `if ver < 3 { migrate_v3(&tx)?; tx.pragma_update(None, "user_version", 3)?; }`；
+    if ver < 3 {
+        migrate_v3(&tx).map_err(|e| format!("migrate v3: {e}"))?;
+        tx.pragma_update(None, "user_version", 3)
+            .map_err(|e| format!("set user_version=3: {e}"))?;
+    }
+    // 未来新增 v4+ 迁移时：
+    // 1. 将 CURRENT_SCHEMA_VERSION 递增到 4；
+    // 2. 在此处追加 `if ver < 4 { migrate_v4(&tx)?; tx.pragma_update(None, "user_version", 4)?; }`；
     // 3. 若某迁移需要重建表并临时关闭 foreign_keys，须在事务外切换 PRAGMA foreign_keys（SQLite 在事务内会忽略该设置）。
 
     tx.commit().map_err(|e| format!("commit migration tx: {e}"))?;
@@ -378,6 +390,27 @@ fn migrate_v2(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         tx.execute_batch("ALTER TABLE retry_queue ADD COLUMN kind TEXT NOT NULL DEFAULT 'retry'")?;
     }
     tx.execute_batch(HEARTBEATS_DDL)?;
+    Ok(())
+}
+
+/// 在 settings 表幂等写入默认主题物理记录（已存在自定义值时保留不变）
+fn seed_default_ui_theme(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO settings (key, value) VALUES ('ui_theme', ?1)",
+        [DEFAULT_UI_THEME],
+    )?;
+    Ok(())
+}
+
+/// v2 -> v3 迁移：幂等写入 settings.ui_theme 默认记录，并为 push_logs / retry_queue 补列 is_fallback。
+fn migrate_v3(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    seed_default_ui_theme(tx)?;
+    if !has_column(tx, "push_logs", "is_fallback")? {
+        tx.execute_batch("ALTER TABLE push_logs ADD COLUMN is_fallback INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if !has_column(tx, "retry_queue", "is_fallback")? {
+        tx.execute_batch("ALTER TABLE retry_queue ADD COLUMN is_fallback INTEGER NOT NULL DEFAULT 0")?;
+    }
     Ok(())
 }
 
@@ -559,9 +592,15 @@ CREATE TABLE IF NOT EXISTS settings (
             assert!(has_column(conn, "templates", "format").unwrap());
             assert!(has_column(conn, "push_logs", "retries").unwrap());
             assert!(has_column(conn, "push_logs", "content_full").unwrap());
+            assert!(has_column(conn, "push_logs", "is_fallback").unwrap());
             assert!(has_column(conn, "retry_queue", "kind").unwrap());
+            assert!(has_column(conn, "retry_queue", "is_fallback").unwrap());
             assert!(has_table(conn, "heartbeats").unwrap());
             assert!(has_index(conn, "idx_heartbeats_enabled_status"));
+            let ui_theme: String = conn
+                .query_row("SELECT value FROM settings WHERE key = 'ui_theme'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ui_theme, DEFAULT_UI_THEME);
             let users: i64 = conn
                 .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
                 .unwrap();
@@ -1002,6 +1041,111 @@ CREATE TABLE IF NOT EXISTS settings (
                 .query_row("SELECT kind FROM retry_queue WHERE task_id = 1", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(kind, "retry");
+        });
+    }
+
+    #[test]
+    fn upgrade_from_v2_seeds_ui_theme_and_adds_is_fallback_preserving_custom_theme() {
+        // 场景 A：v2 库缺 ui_theme 记录与 is_fallback 列 -> 补齐默认值并保留历史行
+        let tmp_a = TempPath::new("db-upgrade-v2-default");
+        {
+            let conn = Connection::open(tmp_a.as_str()).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            conn.execute_batch(V0_1_0_SCHEMA).unwrap();
+            let default_json = crate::retry::DEFAULT_JSON.replace('\'', "''");
+            let policy_default = crate::noise::DEFAULT_POLICY_JSON.replace('\'', "''");
+            conn.execute_batch(&format!(
+                "ALTER TABLE tasks ADD COLUMN retry_json TEXT NOT NULL DEFAULT '{default_json}';
+                 ALTER TABLE tasks ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{policy_default}';
+                 ALTER TABLE task_bindings ADD COLUMN fallback_channel_ids_json TEXT NOT NULL DEFAULT '[]';
+                 ALTER TABLE templates ADD COLUMN format TEXT NOT NULL DEFAULT 'text';
+                 ALTER TABLE push_logs ADD COLUMN retries INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE push_logs ADD COLUMN content_full TEXT NOT NULL DEFAULT '';
+                 CREATE TABLE retry_queue (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id       INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    template_id   INTEGER,
+                    channel_id    INTEGER,
+                    title         TEXT NOT NULL,
+                    body          TEXT NOT NULL,
+                    attempts      INTEGER NOT NULL,
+                    max_retries   INTEGER NOT NULL,
+                    base_ms       INTEGER NOT NULL,
+                    next_retry_at TEXT NOT NULL,
+                    last_error    TEXT,
+                    kind          TEXT NOT NULL DEFAULT 'retry',
+                    created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+                 );
+                 CREATE INDEX idx_retry_queue_due ON retry_queue (next_retry_at);"
+            ))
+            .unwrap();
+            conn.execute_batch(HEARTBEATS_DDL).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            conn.execute("INSERT INTO users (id, username, password_hash) VALUES (1, 'admin', 'h')", []).unwrap();
+            conn.execute("INSERT INTO tasks (id, user_id, name, token_hash, token_prefix) VALUES (1, 1, 'k2', 'h2', 'hb_2')", []).unwrap();
+            conn.execute(
+                "INSERT INTO push_logs (id, user_id, task_id, title, content_brief, status) VALUES (1, 1, 1, 'old-v2', 'b', 'ok')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO retry_queue (task_id, template_id, channel_id, title, body, attempts, max_retries, base_ms, next_retry_at)
+                 VALUES (1, 1, 1, 'q-v2', 'qb', 1, 3, 1000, datetime('now', '+60 seconds'))",
+                [],
+            )
+            .unwrap();
+        }
+        let db_a = init(tmp_a.as_str());
+        db_a.with_conn(|conn| {
+            assert_eq!(read_user_version(conn).unwrap(), CURRENT_SCHEMA_VERSION);
+            let theme: String = conn
+                .query_row("SELECT value FROM settings WHERE key = 'ui_theme'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(theme, DEFAULT_UI_THEME);
+            let log_fb: i64 = conn
+                .query_row("SELECT is_fallback FROM push_logs WHERE id = 1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(log_fb, 0);
+            let q_fb: i64 = conn
+                .query_row("SELECT is_fallback FROM retry_queue WHERE task_id = 1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(q_fb, 0);
+        });
+
+        // 场景 B：v2 库已存在自定义 ui_theme='matrix' -> 迁移不得覆盖
+        let tmp_b = TempPath::new("db-upgrade-v2-custom");
+        {
+            let conn = Connection::open(tmp_b.as_str()).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            conn.execute_batch(V0_1_0_SCHEMA).unwrap();
+            let default_json = crate::retry::DEFAULT_JSON.replace('\'', "''");
+            let policy_default = crate::noise::DEFAULT_POLICY_JSON.replace('\'', "''");
+            conn.execute_batch(&format!(
+                "ALTER TABLE tasks ADD COLUMN retry_json TEXT NOT NULL DEFAULT '{default_json}';
+                 ALTER TABLE tasks ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{policy_default}';
+                 ALTER TABLE task_bindings ADD COLUMN fallback_channel_ids_json TEXT NOT NULL DEFAULT '[]';
+                 ALTER TABLE templates ADD COLUMN format TEXT NOT NULL DEFAULT 'text';
+                 ALTER TABLE push_logs ADD COLUMN retries INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE push_logs ADD COLUMN content_full TEXT NOT NULL DEFAULT '';"
+            ))
+            .unwrap();
+            conn.execute_batch(RETRY_QUEUE_DDL).unwrap();
+            conn.execute_batch(HEARTBEATS_DDL).unwrap();
+            conn.execute("INSERT INTO settings (key, value) VALUES ('ui_theme', 'matrix')", []).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            conn.execute("INSERT INTO users (id, username, password_hash) VALUES (1, 'admin', 'h')", []).unwrap();
+        }
+        let db_b = init(tmp_b.as_str());
+        db_b.with_conn(|conn| {
+            assert_eq!(read_user_version(conn).unwrap(), CURRENT_SCHEMA_VERSION);
+            let theme: String = conn
+                .query_row("SELECT value FROM settings WHERE key = 'ui_theme'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(theme, "matrix");
+            assert!(has_column(conn, "push_logs", "is_fallback").unwrap());
+            assert!(has_column(conn, "retry_queue", "is_fallback").unwrap());
         });
     }
 

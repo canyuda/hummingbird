@@ -1,0 +1,271 @@
+/* 主题 B · 工业硬件电传台（Hardware Console）—— 暖矿石纸感 + 三档拨杆 + 原位手风琴 */
+
+[data-hb-theme="hardware"] {
+  --hb-font-sans: "Public Sans", system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --hb-bg: #f2efe9;
+  --hb-surface: #faf8f4;
+  --hb-surface-alt: #e8e3d9;
+  --hb-input-bg: #ffffff;
+  --hb-code-bg: #ebe6dc;
+  --hb-hover: #e5dfd3;
+  --hb-border: #d4cfc3;
+  --hb-border-strong: #9f9888;
+  --hb-ink: #171716;
+  --hb-muted: #57534e;
+  --hb-ok: #1b6246;
+  --hb-warn: #8a4b00;
+  --hb-warn-ink: #5f3400;
+  --hb-danger: #b83712;
+  --hb-accent-text: var(--hb-accent);
+  --hb-radius: 3px;
+  --hb-control-h: 36px;
+  --hb-toast-bg: #171716;
+  --hb-toast-fg: #faf8f4;
+  background: var(--hb-bg);
+  color: var(--hb-ink);
+}
+
+[data-hb-theme="hardware"] .hw-plate {
+  background: var(--hb-surface);
+  border-bottom: 1.5px solid var(--hb-border-strong);
+}
+
+[data-hb-theme="hardware"] .hw-wrap {
+  max-width: 1340px;
+  margin: 0 auto;
+  padding: 0 22px;
+}
+
+[data-hb-theme="hardware"] .hw-plate-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 13px 0;
+  flex-wrap: wrap;
+}
+
+[data-hb-theme="hardware"] .hw-id {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+[data-hb-theme="hardware"] .hw-emblem {
+  width: 34px;
+  height: 34px;
+  border: 1.5px solid var(--hb-ink);
+  border-radius: 3px;
+  background: var(--hb-bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--hb-accent);
+}
+
+[data-hb-theme="hardware"] .hw-title {
+  font-size: 15.5px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+
+[data-hb-theme="hardware"] .hw-sub {
+  font-size: 12px;
+  color: var(--hb-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+[data-hb-theme="hardware"] .hw-gauges {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+[data-hb-theme="hardware"] .hw-gauge {
+  min-width: 150px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+[data-hb-theme="hardware"] .hw-gauge-top {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--hb-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+[data-hb-theme="hardware"] .hw-meter {
+  display: grid;
+  grid-template-columns: repeat(12, 1fr);
+  gap: 2px;
+  height: 8px;
+}
+
+[data-hb-theme="hardware"] .hw-meter i {
+  background: var(--hb-surface-alt);
+  border: 1px solid var(--hb-border);
+}
+
+[data-hb-theme="hardware"] .hw-meter i.on {
+  background: var(--hb-accent);
+  border-color: var(--hb-accent);
+}
+
+[data-hb-theme="hardware"] .hw-meter i.warn {
+  background: var(--hb-danger);
+  border-color: var(--hb-danger);
+}
+
+[data-hb-theme="hardware"] .hw-lever {
+  display: inline-flex;
+  border: 1.5px solid var(--hb-ink);
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--hb-bg);
+}
+
+[data-hb-theme="hardware"] .hw-lever button {
+  border: none;
+  border-right: 1px solid var(--hb-border-strong);
+  background: transparent;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+[data-hb-theme="hardware"] .hw-lever button:last-child {
+  border-right: none;
+}
+
+[data-hb-theme="hardware"] .hw-lever button.active {
+  background: var(--hb-accent);
+  color: var(--hb-accent-fg);
+}
+
+[data-hb-theme="hardware"] .hw-lever button.active.drop {
+  background: var(--hb-danger);
+  color: #fff;
+}
+
+[data-hb-theme="hardware"] .hw-lever button.active.defer {
+  background: var(--hb-warn);
+  color: #fff;
+}
+
+[data-hb-theme="hardware"] .hw-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-top: 1px solid var(--hb-border);
+  overflow-x: auto;
+  padding: 6px 0;
+}
+
+[data-hb-theme="hardware"] .hw-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--hb-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+[data-hb-theme="hardware"] .hw-tab:hover {
+  background: var(--hb-surface-alt);
+  color: var(--hb-ink);
+}
+
+[data-hb-theme="hardware"] .hw-tab.active {
+  background: var(--hb-ink);
+  color: var(--hb-surface);
+  font-weight: 600;
+}
+
+[data-hb-theme="hardware"] .hw-regs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(126px, 1fr));
+  border: 1px solid var(--hb-border-strong);
+  border-radius: 3px;
+  background: var(--hb-surface);
+  margin: 18px 0 16px;
+  overflow: hidden;
+}
+
+[data-hb-theme="hardware"] .hw-reg {
+  padding: 11px 13px;
+  border-right: 1px solid var(--hb-border);
+  border-bottom: 1px solid var(--hb-border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+[data-hb-theme="hardware"] .hw-reg span {
+  font-size: 11.5px;
+  color: var(--hb-muted);
+}
+
+[data-hb-theme="hardware"] .hw-reg b {
+  font-size: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-hb-theme="hardware"] .hw-main {
+  padding: 18px 0 42px;
+}
+
+[data-hb-theme="hardware"] .hw-panel {
+  border: 1px solid var(--hb-border-strong);
+  border-radius: 3px;
+  background: var(--hb-surface);
+  padding: 14px 16px;
+  margin-bottom: 14px;
+}
+
+[data-hb-theme="hardware"] .hw-accordion-body {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--hb-border-strong);
+}
+
+[data-hb-theme="hardware"] .hw-led {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  flex: none;
+  background: var(--hb-border-strong);
+}
+
+[data-hb-theme="hardware"] .hw-led.ok {
+  background: var(--hb-ok);
+}
+
+[data-hb-theme="hardware"] .hw-led.err {
+  background: var(--hb-danger);
+}
+
+[data-hb-theme="hardware"] .hw-led.warn {
+  background: var(--hb-warn);
+}
+
+@media (max-width: 640px) {
+  [data-hb-theme="hardware"] .hw-wrap {
+    padding: 0 12px;
+  }
+}

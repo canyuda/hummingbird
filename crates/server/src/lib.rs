@@ -312,6 +312,7 @@ pub fn dispatch(ctx: ReqCtx, state: &Arc<AppState>) -> ResponseBox {
     // ---- 1. 公开端点 ----
     match (m, path.as_str()) {
         ("GET", "/api/health") => return box_resp(into_response((200, json!({"status": "ok"}), None))),
+        ("GET", "/api/site") => return box_resp(into_response(api_admin::site_public_get(state))),
         ("GET", "/metrics") => return box_resp(metrics::handle(state, &ctx)),
         ("POST", "/api/auth/login") => return box_resp(into_response(api_auth::login(state, &ctx))),
         ("POST", "/api/auth/logout") => return box_resp(into_response(api_auth::logout(state, &ctx))),
@@ -451,6 +452,7 @@ fn admin_dispatch(
     } else {
         match (m, path) {
             ("GET", "/api/auth/me") => api_auth::me(state, session),
+            ("PUT", "/api/auth/password") => api_auth::change_password(state, session, ctx),
             ("GET", "/api/auth/sessions") => api_auth::sessions_list(state, session, ctx),
             ("DELETE", "/api/auth/sessions/others") => {
                 api_auth::sessions_delete_others(state, session, ctx)
@@ -495,6 +497,116 @@ fn mime_of(file: &str) -> &'static str {
         "png" => "image/png",
         "ico" => "image/x-icon",
         "json" => "application/json",
+        "woff2" => "font/woff2",
+        "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mime_of_serves_fonts_and_license_text() {
+        assert_eq!(mime_of("fonts/instrument-sans/latin.woff2"), "font/woff2");
+        assert_eq!(
+            mime_of("fonts/instrument-sans/OFL.txt"),
+            "text/plain; charset=utf-8"
+        );
+    }
+
+    #[test]
+    fn dispatch_exposes_public_site_and_normal_session_password_change() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hb-lib-dispatch-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let db = db::init(tmp.to_str().unwrap());
+        let pw_hash = auth::hash_password("PassInit123!");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE users SET password_hash = ?1, must_change_password = 0 WHERE username = 'admin'",
+                [&pw_hash],
+            )
+            .unwrap();
+        });
+        let state = AppState::new(
+            db,
+            Config {
+                db_path: tmp.to_str().unwrap().to_string(),
+                bind_addr: String::new(),
+                ..Default::default()
+            },
+            Arc::new(delivery::RealChannelSender),
+        );
+
+        // 未登录 GET /api/site -> 200
+        let site_resp = dispatch(
+            ReqCtx {
+                method: "GET".into(),
+                path: "/api/site".into(),
+                query: String::new(),
+                body: serde_json::Value::Null,
+                body_state: http::BodyState::Empty,
+                ip: String::new(),
+                user_agent: String::new(),
+                session_token: None,
+                bearer_token: None,
+                has_xhr_header: false,
+            },
+            &state,
+        );
+        assert_eq!(site_resp.status_code(), tiny_http::StatusCode(200));
+
+        // 登录后常态会话（must_change_password = 0）改密：缺 X-Requested-With -> 403，带头 -> 200
+        let raw_sess = auth::gen_random_string(24);
+        let sess_hash = auth::sha256_hex(&raw_sess);
+        state.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO sessions (token_hash, user_id, expires_at)
+                 VALUES (?1, 1, datetime('now', '+1 day'))",
+                [&sess_hash],
+            )
+            .unwrap();
+        });
+        let no_xhr = dispatch(
+            ReqCtx {
+                method: "PUT".into(),
+                path: "/api/auth/password".into(),
+                query: String::new(),
+                body: json!({"old_password": "PassInit123!", "new_password": "PassNext456!"}),
+                body_state: http::BodyState::Json,
+                ip: String::new(),
+                user_agent: String::new(),
+                session_token: Some(raw_sess.clone()),
+                bearer_token: None,
+                has_xhr_header: false,
+            },
+            &state,
+        );
+        assert_eq!(no_xhr.status_code(), tiny_http::StatusCode(403));
+
+        let with_xhr = dispatch(
+            ReqCtx {
+                method: "PUT".into(),
+                path: "/api/auth/password".into(),
+                query: String::new(),
+                body: json!({"old_password": "PassInit123!", "new_password": "PassNext456!"}),
+                body_state: http::BodyState::Json,
+                ip: String::new(),
+                user_agent: String::new(),
+                session_token: Some(raw_sess),
+                bearer_token: None,
+                has_xhr_header: true,
+            },
+            &state,
+        );
+        assert_eq!(with_xhr.status_code(), tiny_http::StatusCode(200));
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(format!("{}-wal", tmp.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", tmp.display()));
     }
 }

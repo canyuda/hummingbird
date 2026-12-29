@@ -165,6 +165,7 @@ mod tests {
                 error: None,
                 cost_ms: 10,
                 retries: 0,
+                is_fallback: false,
             },
         );
 
