@@ -46,13 +46,13 @@ The Web console ships with **4 distinct layout and interaction themes**. Click a
 
 - 🧠 **Tiny memory footprint** — pure synchronous Rust stack (`tiny_http` + `ureq` + `rusqlite` + `minijinja` + sync `lettre`), at most **1** Condvar timer thread, zero `tokio`/async runtime
 - 📦 **4.4 MB single binary** — embeds the 4-theme Vue 3 console plus 4 SIL OFL variable `.woff2` fonts (zero external CDNs); deploy by copying one file
-- 🍓 **Built for low-memory devices** — verified on a Raspberry Pi 3B+ (1 GB), single-file SQLite (`v3`) storage with zero-dependency cross-platform `runtime.rss_bytes` telemetry, streaming online `VACUUM INTO` hot backup and JSON config export/import
+- 🍓 **Built for low-memory devices** — verified on a Raspberry Pi 3B+ (1 GB), single-file SQLite (`v4`) storage with zero-dependency cross-platform `runtime.rss_bytes` telemetry, streaming online `VACUUM INTO` hot backup and JSON config export/import
 
 | Metric | Target | Measured |
 |---|---|---|
 | Idle RSS | < 16 MB | **7.5 MB** (macOS arm64 baseline) / **7 MB** (Windows x64 `v0.4.1`, idle with no traffic) / **8.2–10.4 MB** (Windows x64 `v0.4.0`, console tour) |
 | Binary size (frontend embedded) | < 20 MB (~7 MB practical target) | **4.42 MB** (4,637,184 bytes, Windows x64 `v0.5.0` release) |
-| Unit tests | — | **99/99** passed (0 warnings) |
+| Unit tests | — | **106/106** passed (0 warnings) |
 | Cross-platform HTTP E2E | — | **`tests/http_e2e.rs` 2/2** passed (incl. `503` concurrency cap) |
 
 ## 📮 Supported Channels (13)
@@ -223,7 +223,7 @@ hummingbird/
 │   ├── src/noise.rs         # in-memory DedupCache + cross-midnight QuietHours
 │   ├── src/heartbeat.rs     # heartbeat CRUD + /hb/<token> + overdue scanner
 │   ├── src/metrics.rs       # GET /metrics OpenMetrics exporter
-│   ├── src/db.rs            # SQLite single connection + v2 migrations + VACUUM INTO
+│   ├── src/db.rs            # SQLite single connection + v4 migrations + VACUUM INTO
 │   ├── src/auth.rs          # argon2 / tokens / brute-force lockout
 │   ├── src/api_auth.rs      # login/logout/password APIs
 │   ├── src/api_admin.rs     # admin APIs (channels/templates/tasks/queue/replay/settings/backup)
@@ -246,7 +246,7 @@ hummingbird/
 
 ## 📚 Documentation (Chinese)
 
-- [Design document](docs/自研消息网关设计文档.md) (v0.16)
+- [Design document](docs/自研消息网关设计文档.md) (v0.18)
 - [Deployment guide](docs/自研消息网关部署指南.md)
 - [Runtime defaults & autostart](docs/自研消息网关运行时默认与自启动.md)
 

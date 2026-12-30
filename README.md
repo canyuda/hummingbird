@@ -46,13 +46,13 @@ Web 管理台内置 **4 套布局与交互范式迥异的主题**，可在「设
 
 - 🧠 **超低常驻内存** —— 纯同步 Rust 栈（`tiny_http` + `ureq` + `rusqlite` + `minijinja` + 同步 `lettre`），仅维护 **1 条** Condvar 单定时线程，零 `tokio`/async 运行时
 - 📦 **4.4 MB 单二进制** —— 内嵌四套主题 Vue 3 管理台与 4 款 SIL OFL 本地 `.woff2` 字体（零外链 CDN），`scp` 一个文件即完成部署
-- 🍓 **为小内存设备而生** —— 树莓派 3B+（1 GB）实测可跑，SQLite 单文件存储（`v3`），支持全平台零新依赖 `runtime.rss_bytes` 遥测、`VACUUM INTO` 文件流式在线热备份与配置 JSON 导入导出
+- 🍓 **为小内存设备而生** —— 树莓派 3B+（1 GB）实测可跑，SQLite 单文件存储（`v4`），支持全平台零新依赖 `runtime.rss_bytes` 遥测、`VACUUM INTO` 文件流式在线热备份与配置 JSON 导入导出
 
 | 指标 | 目标 | 实测 |
 |---|---|---|
 | 常态空闲 RSS | < 16 MB | **7.5 MB**（macOS arm64 基线）/ **7 MB**（Windows x64 `v0.4.1` 空闲无流量）/ **8.2–10.4 MB**（Windows x64 `v0.4.0` 控制台巡检） |
 | 二进制体积（含内嵌前端） | < 20 MB（实务目标 ~7 MB） | **4.42 MB**（4,637,184 bytes，Windows x64 `v0.5.0` release） |
-| 单元测试 | — | **99/99** 通过（0 警告） |
+| 单元测试 | — | **106/106** 通过（0 警告） |
 | 跨平台 HTTP 集成测试 | — | **`tests/http_e2e.rs` 2/2** 通过（含并发 `503` 护栏） |
 
 ## 📮 支持的渠道（13 种）
@@ -223,7 +223,7 @@ hummingbird/
 │   ├── src/noise.rs         # 内存 DedupCache + 跨午夜 QuietHours
 │   ├── src/heartbeat.rs     # 失联告警 CRUD + /hb/<token> + 扫描
 │   ├── src/metrics.rs       # GET /metrics OpenMetrics 导出
-│   ├── src/db.rs            # SQLite 单连接 + 版本化迁移（v2）+ VACUUM INTO
+│   ├── src/db.rs            # SQLite 单连接 + 版本化迁移（v4）+ VACUUM INTO
 │   ├── src/auth.rs          # argon2 / token / 防爆破锁定
 │   ├── src/api_auth.rs      # 登录/登出/改密 API
 │   ├── src/api_admin.rs     # 管理 API（渠道/模板/任务/队列/日志重发/设置/热备份）
@@ -246,7 +246,7 @@ hummingbird/
 
 ## 📚 更多文档
 
-- [设计文档](docs/自研消息网关设计文档.md)（v0.16）
+- [设计文档](docs/自研消息网关设计文档.md)（v0.18）
 - [部署指南](docs/自研消息网关部署指南.md)
 - [运行时默认与自启动](docs/自研消息网关运行时默认与自启动.md)
 
