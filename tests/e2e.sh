@@ -258,11 +258,13 @@ assert_contains "$R" '"ui_theme":"editorial"' "主题记录生效"
 R=$(J -X PUT $BASE/api/settings -d '{"ui_theme":"invalid"}')
 assert_contains "$R" 'ui_theme must be one of' "非法主题被拒（400）"
 
-say "任务删除保护（被心跳引用返回 409）"
-R=$(J -X POST $BASE/api/heartbeats -d '{"name":"ref-hb","task_id":1,"template_id":'"$TPL_ID"',"interval_secs":60,"grace_secs":10}')
+say "独立失联告警（直选渠道、内置通知、引用渠道保护 409）"
+R=$(J -X POST $BASE/api/heartbeats -d '{"name":"ref-hb","channel_ids":[1],"interval_secs":60,"grace_secs":10}')
 HB_ID=$(echo "$R" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
-R=$(J -X DELETE $BASE/api/tasks/1)
-assert_contains "$R" 'referenced by heartbeats' "被心跳引用的任务拒绝删除（409）"
+R=$(J -X POST $BASE/api/heartbeats/$HB_ID/test -d '{"kind":"down"}')
+assert_contains "$R" '失联告警' "失联告警一键测试返回内置卡片标题"
+R=$(J -X DELETE $BASE/api/channels/1)
+assert_contains "$R" 'referenced by tasks or heartbeats' "被心跳引用的渠道拒绝删除（409）"
 J -X DELETE $BASE/api/heartbeats/$HB_ID > /dev/null
 
 say "模板删除保护"

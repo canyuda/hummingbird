@@ -291,10 +291,10 @@ fn full_gateway_http_e2e() {
 
     let mut cli = Client::new(format!("http://{srv_addr}"));
 
-    // 1. Health, schema v3 ui_theme row, public /api/site, font MIME, login & CSRF & forced password change
+    // 1. Health, schema v4 ui_theme row, public /api/site, font MIME, login & CSRF & forced password change
     state.db.with_conn(|conn| {
         let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 4);
         let theme: String = conn
             .query_row("SELECT value FROM settings WHERE key = 'ui_theme'", [], |r| r.get(0))
             .unwrap();
@@ -309,6 +309,7 @@ fn full_gateway_http_e2e() {
     assert_eq!(site_obj["theme_color"], "#10b981");
     assert!(!site_obj.contains_key("log_retention_days"));
     assert!(!site_obj.contains_key("maintenance_mode"));
+    assert!(!site_obj.contains_key("display_tz_offset_min"));
 
     let font_resp = ureq::get(&format!("http://{srv_addr}/fonts/instrument-sans/latin.woff2"))
         .call()
@@ -539,7 +540,7 @@ fn full_gateway_http_e2e() {
         .1["id"]
         .as_i64()
         .unwrap();
-    let tpl_orphan = cli
+    let _tpl_orphan = cli
         .json_req(
             "POST",
             "/api/templates",
@@ -736,7 +737,7 @@ fn full_gateway_http_e2e() {
     let (_, ov) = cli.json_req("GET", "/api/overview", false, None);
     assert!(ov["templates"].as_i64().unwrap() >= 3);
     assert!(ov["logs_total"].as_i64().unwrap() > 0);
-    assert_eq!(ov["runtime"]["schema_version"], 3);
+    assert_eq!(ov["runtime"]["schema_version"], 4);
     assert_eq!(ov["runtime"]["rss_budget_bytes"], 16_777_216);
     assert!(ov["runtime"]["binary_bytes"].as_u64().unwrap() > 0);
     assert!(ov["runtime"]["db_bytes"].as_u64().unwrap() > 0);
@@ -791,31 +792,73 @@ fn full_gateway_http_e2e() {
         thread::sleep(Duration::from_millis(50));
     }
 
-    // 5. Heartbeat: unbound rejected, ping, invalid token 401, scheduler down + recovery
+    // 5. Heartbeat: 独立主/备渠道配置、空/非法校验、单次测试通知、display_tz_offset_min、内置与自定义通知、引用保护解耦
     let main_task_id = cli.json_req("GET", "/api/tasks", false, None).1["tasks"][0]["id"]
         .as_i64()
         .unwrap();
+    // 空主渠道与不存在模板均返回 400
     assert_eq!(
         cli.json_req(
             "POST",
             "/api/heartbeats",
             true,
-            Some(json!({"name": "bad-hb", "task_id": main_task_id, "template_id": tpl_orphan, "interval_secs": 1, "grace_secs": 0})),
+            Some(json!({"name": "bad-hb-empty", "channel_ids": [], "interval_secs": 1, "grace_secs": 0})),
         )
         .0,
-        403
+        400
     );
-    let hb_tok = cli
+    assert_eq!(
+        cli.json_req(
+            "POST",
+            "/api/heartbeats",
+            true,
+            Some(json!({"name": "bad-hb-tpl", "channel_ids": [ch_ok], "template_id": 9999, "interval_secs": 1, "grace_secs": 0})),
+        )
+        .0,
+        400
+    );
+    // display_tz_offset_min 校验、原子回滚与不泄露至公开 /api/site
+    assert_eq!(
+        cli.json_req("PUT", "/api/settings", true, Some(json!({"site_title": "Nope", "display_tz_offset_min": "999"}))).0,
+        400
+    );
+    let (_, cur_set) = cli.json_req("GET", "/api/settings", false, None);
+    assert_eq!(cur_set["settings"]["display_tz_offset_min"], "480");
+    assert!(cli.json_req("GET", "/api/site", false, None).1.get("display_tz_offset_min").is_none());
+
+    // 创建默认内置卡片心跳（不传 template_id）+ 自定义模板心跳（引用 tpl_hb）
+    let hb_builtin_res = cli
         .json_req(
             "POST",
             "/api/heartbeats",
             true,
-            Some(json!({"name": "nightly", "task_id": main_task_id, "template_id": tpl_hb, "interval_secs": 1, "grace_secs": 0})),
+            Some(json!({"name": "nightly", "channel_ids": [ch_ok], "interval_secs": 1, "grace_secs": 0})),
         )
-        .1["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .1;
+    let hb_builtin_id = hb_builtin_res["id"].as_i64().unwrap();
+    let hb_tok = hb_builtin_res["token"].as_str().unwrap().to_string();
+    let hb_custom_res = cli
+        .json_req(
+            "POST",
+            "/api/heartbeats",
+            true,
+            Some(json!({"name": "nightly-custom", "channel_ids": [ch_ok], "fallback_channel_ids": [ch_feishu], "template_id": tpl_hb, "interval_secs": 300, "grace_secs": 60})),
+        )
+        .1;
+    let hb_custom_id = hb_custom_res["id"].as_i64().unwrap();
+
+    // 一键单次测试通知：不改变 pending/up 状态，不写 push_logs
+    let logs_before_hb_test = cli.json_req("GET", "/api/messages", false, None).1["total"].as_i64().unwrap();
+    let (ht_st, ht_body) = cli.json_req(
+        "POST",
+        &format!("/api/heartbeats/{hb_builtin_id}/test"),
+        true,
+        Some(json!({"kind": "down"})),
+    );
+    assert_eq!(ht_st, 200);
+    assert_eq!(ht_body["title"], "🔴【失联告警】nightly 超时未上报");
+    assert_eq!(cli.json_req("GET", "/api/messages", false, None).1["total"].as_i64().unwrap(), logs_before_hb_test);
+
     assert_eq!(cli.req("GET", "/hb/invalid-tok", false, None, None).0, 401);
     assert_eq!(cli.req("GET", &format!("/hb/{hb_tok}"), false, None, None).0, 200);
 
@@ -832,12 +875,33 @@ fn full_gateway_http_e2e() {
         assert!(hb_wait.elapsed() < Duration::from_secs(5), "heartbeat never turned down");
         thread::sleep(Duration::from_millis(100));
     }
-    // 心跳 down 期间 overdue_secs 为非负整数，且被心跳引用的任务拒绝删除（409）
+    // 心跳 down 期间 overdue_secs 为非负整数；被心跳引用的渠道/模板禁删（409），但任务解绑与独立临时任务删除不再受阻（200）
     let (_, hbs_down) = cli.json_req("GET", "/api/heartbeats", false, None);
     let hb_down_row = hbs_down["heartbeats"].as_array().unwrap().iter().find(|h| h["name"] == "nightly").unwrap();
     assert_eq!(hb_down_row["status"], "down");
     assert!(hb_down_row["overdue_secs"].as_i64().unwrap() >= 0);
-    assert_eq!(cli.json_req("DELETE", &format!("/api/tasks/{main_task_id}"), true, None).0, 409);
+    assert!(hb_down_row["template_id"].is_null());
+
+    // 测试任务与心跳彻底解耦：临时任务创建后可直接删除（200）
+    let _tmp_tok = cli
+        .json_req(
+            "POST",
+            "/api/tasks",
+            true,
+            Some(json!({"name": "ephemeral", "bindings": [{"template_id": tpl_alert, "channel_ids": [ch_ok]}]})),
+        )
+        .1;
+    let tmp_task_id = cli
+        .json_req("GET", "/api/tasks", false, None)
+        .1["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "ephemeral")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(cli.json_req("DELETE", &format!("/api/tasks/{tmp_task_id}"), true, None).0, 200);
 
     let (st, rec_txt, _, _) = cli.req("POST", &format!("/hb/{hb_tok}"), false, None, None);
     assert_eq!(st, 200);
@@ -846,10 +910,39 @@ fn full_gateway_http_e2e() {
     let hb_up_row = hbs_up["heartbeats"].as_array().unwrap().iter().find(|h| h["name"] == "nightly").unwrap();
     assert!(hb_up_row["overdue_secs"].is_null());
 
-    // Verify webhook received both down and recovered
+    // Verify webhook received built-in down and recovered cards, and push_logs recorded task_id: null
     let hook_bodies = hook.received.lock().unwrap().clone();
-    assert!(hook_bodies.iter().any(|(_, b, _)| b.contains("down")));
-    assert!(hook_bodies.iter().any(|(_, b, _)| b.contains("recovered")));
+    assert!(hook_bodies.iter().any(|(_, b, _)| b.contains("失联告警") && b.contains("UTC+8")));
+    assert!(hook_bodies.iter().any(|(_, b, _)| b.contains("恢复通知") && b.contains("UTC+8")));
+    let hb_null_task_log = cli
+        .json_req("GET", "/api/messages", false, None)
+        .1["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["task_id"].is_null() && m["title"].as_str().is_some_and(|t| t.contains("失联告警")));
+    assert!(hb_null_task_log, "expected heartbeat push_log with task_id = null");
+
+    // 额外核验自定义模板心跳测试通知携带完整变量
+    let (hct_st, hct_body) = cli.json_req(
+        "POST",
+        &format!("/api/heartbeats/{hb_custom_id}/test"),
+        true,
+        Some(json!({"kind": "recovered"})),
+    );
+    assert_eq!(hct_st, 200);
+    assert!(hct_body["title"].as_str().unwrap().contains("nightly-custom"));
+    // 停用 1s 周期的 nightly，避免后续维护期测试期间后台调度器异步补写 down 日志
+    assert_eq!(
+        cli.json_req(
+            "PUT",
+            &format!("/api/heartbeats/{hb_builtin_id}"),
+            true,
+            Some(json!({"enabled": false})),
+        )
+        .0,
+        200
+    );
 
     // 5.5 v0.3.0: 400 invalid JSON, 413 >2MB, POST /push/<token> + query precedence,
     // webhook custom headers + HMAC signature, draft preview, log q search,
@@ -952,8 +1045,10 @@ fn full_gateway_http_e2e() {
     assert_eq!(st, 200);
     assert_eq!(qlogs["total"], 1);
 
-    // Reference integrity 409 on deleting referenced channel & unbinding/deleting hb-referenced template
+    // Reference integrity 409 on deleting referenced channel & hb-referenced custom template;
+    // task unbinding is now decoupled from heartbeats and returns 200.
     assert_eq!(cli.json_req("DELETE", &format!("/api/channels/{ch_ok}"), true, None).0, 409);
+    assert_eq!(cli.json_req("DELETE", &format!("/api/channels/{ch_feishu}"), true, None).0, 409);
     assert_eq!(cli.json_req("DELETE", &format!("/api/templates/{tpl_hb}"), true, None).0, 409);
     assert_eq!(
         cli.json_req(
@@ -963,7 +1058,7 @@ fn full_gateway_http_e2e() {
             Some(json!({"bindings": [{"template_id": tpl_alert, "channel_ids": [ch_ok]}]})),
         )
         .0,
-        409
+        200
     );
 
     // Maintenance mode drop & defer -> turn off releases queue

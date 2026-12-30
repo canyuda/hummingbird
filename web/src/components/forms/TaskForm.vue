@@ -52,11 +52,16 @@ const hydrate = (t) => {
     id: t.id,
     name: t.name || '',
     enabled: Boolean(t.enabled),
-    bindings: (t.bindings || []).map((b) => ({
-      template_id: b.template_id,
-      channel_ids: [...(b.channel_ids || [])],
-      fallback_channel_ids: [...(b.fallback_channel_ids || [])],
-    })),
+    bindings: (t.bindings || []).map((b) => {
+      const primary = [...new Set(b.channel_ids || [])]
+      const primarySet = new Set(primary)
+      const fallback = [...new Set(b.fallback_channel_ids || [])].filter((id) => !primarySet.has(id))
+      return {
+        template_id: b.template_id,
+        channel_ids: primary,
+        fallback_channel_ids: fallback,
+      }
+    }),
     retry: {
       enabled: Boolean(t.retry?.enabled ?? true),
       max: Number(t.retry?.max ?? 3),
@@ -84,10 +89,11 @@ const addBinding = () => {
   })
 }
 
-const toggleChannel = (arr, id) => {
-  const idx = arr.indexOf(id)
-  if (idx >= 0) arr.splice(idx, 1)
-  else arr.push(id)
+const toggleChannel = (targetArr, otherArr, id) => {
+  if (otherArr.includes(id)) return
+  const idx = targetArr.indexOf(id)
+  if (idx >= 0) targetArr.splice(idx, 1)
+  else targetArr.push(id)
 }
 
 const contractText = computed(() =>
@@ -198,7 +204,9 @@ const save = async () => {
               type="button"
               class="hb-chip"
               :class="{ active: b.channel_ids.includes(c.id) }"
-              @click="toggleChannel(b.channel_ids, c.id)"
+              :disabled="b.fallback_channel_ids.includes(c.id)"
+              :title="b.fallback_channel_ids.includes(c.id) ? '已选为备用降级渠道，主备渠道互斥' : ''"
+              @click="toggleChannel(b.channel_ids, b.fallback_channel_ids, c.id)"
             >
               {{ c.name }}
             </button>
@@ -206,7 +214,7 @@ const save = async () => {
           </div>
         </div>
         <div>
-          <div class="hb-muted" style="margin-bottom: 5px">备用降级渠道（仅全部主渠道终态失败后按序尝试）</div>
+          <div class="hb-muted" style="margin-bottom: 5px">备用降级渠道（与主渠道互斥，仅全部主渠道终态失败后按序尝试）</div>
           <div class="hb-chip-group">
             <button
               v-for="c in channels"
@@ -214,7 +222,9 @@ const save = async () => {
               type="button"
               class="hb-chip fb"
               :class="{ active: b.fallback_channel_ids.includes(c.id) }"
-              @click="toggleChannel(b.fallback_channel_ids, c.id)"
+              :disabled="b.channel_ids.includes(c.id)"
+              :title="b.channel_ids.includes(c.id) ? '已选为主渠道，主备渠道互斥' : ''"
+              @click="toggleChannel(b.fallback_channel_ids, b.channel_ids, c.id)"
             >
               {{ c.name }}
             </button>

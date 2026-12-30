@@ -19,7 +19,7 @@ const copyText = async (txt, label) => {
 </script>
 
 <template>
-  <div class="hb-overlay" @click.self="emit('close')">
+  <div class="hb-overlay">
     <div class="hb-modal" role="dialog" aria-modal="true">
       <div class="hb-modal-head">
         <h3><HbIcon name="key" :size="16" /> {{ secret.title }}</h3>

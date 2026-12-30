@@ -15,6 +15,9 @@ import {
   runtimeChipText,
   fmtDuration,
   buildContractSummary,
+  formatUtcByOffset,
+  formatHeartbeatRoute,
+  tzLabel,
 } from '../shared/constants'
 import {
   useConsoleActions,
@@ -66,7 +69,9 @@ const badgeFor = (id) => {
   if (id === 'templates') return { text: props.templates.length }
   if (id === 'tasks') return { text: props.tasks.length }
   if (id === 'heartbeats') return { text: downCount.value ? `${downCount.value} 失联` : props.heartbeats.length, err: downCount.value > 0 }
-  if (id === 'queue') return { text: props.queue.length }
+  if (id === 'queue') {
+    return { text: props.tab === 'queue' ? props.queue.length : Number(props.overview?.pending_retries ?? props.queue.length) }
+  }
   return null
 }
 
@@ -107,7 +112,7 @@ const onSaved = () => {
           <div style="font-weight: 700; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
             {{ settings.site_title || '蜂鸟' }}
           </div>
-          <div class="hb-muted" style="font-size: 11px">v{{ overview?.runtime?.version || '0.4.1' }}</div>
+          <div class="hb-muted" style="font-size: 11px">v{{ overview?.runtime?.version || '0.5.0' }}</div>
         </div>
       </div>
 
@@ -195,7 +200,7 @@ const onSaved = () => {
         <div class="st-card" style="margin-top: 16px; padding: 16px">
           <div class="hb-spread" style="margin-bottom: 10px">
             <strong>快速开始</strong>
-            <span class="hb-muted hb-tabular">{{ runtimeChip }} · DB v{{ overview?.runtime?.schema_version ?? 3 }}</span>
+            <span class="hb-muted hb-tabular">{{ runtimeChip }} · DB v{{ overview?.runtime?.schema_version ?? 4 }}</span>
           </div>
           <div class="hb-row">
             <button class="hb-btn" @click="switchTo('channels'); openDrawer('channel', '新增渠道')">1. 添加渠道</button>
@@ -307,7 +312,7 @@ const onSaved = () => {
       <div v-else-if="tab === 'heartbeats'" class="st-card hb-table-wrap">
         <table class="hb-table">
           <thead>
-            <tr><th>名称</th><th>启用</th><th>状态</th><th>令牌前缀</th><th>任务 / 模板</th><th>周期 / 宽限</th><th>最近上报</th><th style="text-align: right">操作</th></tr>
+            <tr><th>名称</th><th>启用</th><th>状态</th><th>令牌前缀</th><th>渠道 / 通知方式</th><th>周期 / 宽限</th><th>最近上报</th><th style="text-align: right">操作</th></tr>
           </thead>
           <tbody>
             <tr v-for="h in heartbeats" :key="h.id">
@@ -322,11 +327,12 @@ const onSaved = () => {
                 </span>
               </td>
               <td><code>{{ h.token_prefix }}…</code></td>
-              <td class="hb-muted">{{ h.task_name || '#' + h.task_id }} / {{ h.template_name || '#' + h.template_id }}</td>
+              <td class="hb-muted">{{ formatHeartbeatRoute(h, channels) }} · {{ h.template_name || '内置通知' }}</td>
               <td class="hb-muted hb-tabular">{{ h.interval_secs }}s + {{ h.grace_secs }}s</td>
-              <td class="hb-muted hb-tabular" style="white-space: nowrap">{{ h.last_ping_at || '从未上报' }}</td>
+              <td class="hb-muted hb-tabular" style="white-space: nowrap">{{ h.last_ping_at ? formatUtcByOffset(h.last_ping_at, settings.display_tz_offset_min) : '从未上报' }}</td>
               <td style="text-align: right; white-space: nowrap">
                 <div class="hb-row" style="justify-content: flex-end; flex-wrap: nowrap">
+                  <button class="hb-btn sm" @click="act.testHeartbeat(h)">测试</button>
                   <button class="hb-btn sm" @click="act.regenHeartbeatToken(h)">重置令牌</button>
                   <button class="hb-btn sm" @click="openDrawer('heartbeat', `编辑心跳 · ${h.name}`, h)">编辑</button>
                   <button class="hb-btn sm danger" @click="act.deleteHeartbeat(h)">删除</button>
@@ -344,7 +350,7 @@ const onSaved = () => {
       <div v-else-if="tab === 'queue'" class="st-card hb-table-wrap">
         <table class="hb-table">
           <thead>
-            <tr><th>ID</th><th>类型</th><th>任务 / 渠道</th><th>标题与正文</th><th>尝试</th><th>下次执行 (UTC)</th><th style="text-align: right">操作</th></tr>
+            <tr><th>ID</th><th>类型</th><th>来源 / 渠道</th><th>标题与正文</th><th>尝试</th><th>下次执行 ({{ tzLabel(settings.display_tz_offset_min) }})</th><th style="text-align: right">操作</th></tr>
           </thead>
           <tbody>
             <tr v-for="q in queue" :key="q.id">
@@ -353,13 +359,13 @@ const onSaved = () => {
                 <span class="hb-tag" :class="q.kind === 'deferred' ? 'warn' : 'gray'">{{ q.kind }}</span>
                 <span v-if="q.is_fallback" class="hb-tag fb" style="margin-left: 4px">备</span>
               </td>
-              <td>{{ q.task_name || '#' + q.task_id }} / {{ q.channel_name || '#' + q.channel_id }}</td>
+              <td>{{ q.task_name || (q.task_id ? '#' + q.task_id : '失联告警') }} / {{ q.channel_name || '#' + q.channel_id }}</td>
               <td style="max-width: 280px">
                 <div style="font-weight: 500">{{ q.title }}</div>
                 <div class="hb-muted" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ q.body }}</div>
               </td>
               <td class="hb-tabular">{{ q.attempts }} / {{ q.max_retries }}</td>
-              <td class="hb-muted hb-tabular" style="white-space: nowrap">{{ q.next_retry_at }}</td>
+              <td class="hb-muted hb-tabular" style="white-space: nowrap">{{ formatUtcByOffset(q.next_retry_at, settings.display_tz_offset_min) }}</td>
               <td style="text-align: right">
                 <button class="hb-btn sm danger" @click="act.cancelQueueItem(q)">取消</button>
               </td>
@@ -400,12 +406,12 @@ const onSaved = () => {
         <div class="st-card hb-table-wrap">
           <table class="hb-table">
             <thead>
-              <tr><th>时间 (UTC)</th><th>任务</th><th>渠道</th><th>标题</th><th>状态</th><th>耗时</th><th style="text-align: right">操作</th></tr>
+              <tr><th>时间 ({{ tzLabel(settings.display_tz_offset_min) }})</th><th>来源/任务</th><th>渠道</th><th>标题</th><th>状态</th><th>耗时</th><th style="text-align: right">操作</th></tr>
             </thead>
             <tbody>
               <tr v-for="l in logs" :key="l.id">
-                <td class="hb-muted hb-tabular" style="white-space: nowrap">{{ l.created_at }}</td>
-                <td>{{ l.task || '#' + (l.task_id ?? '-') }}</td>
+                <td class="hb-muted hb-tabular" style="white-space: nowrap">{{ formatUtcByOffset(l.created_at, settings.display_tz_offset_min) }}</td>
+                <td>{{ l.task || (l.task_id ? '#' + l.task_id : '失联告警') }}</td>
                 <td>{{ l.channel || '#' + (l.channel_id ?? '-') }}</td>
                 <td>{{ l.title }}</td>
                 <td style="white-space: nowrap">
@@ -448,7 +454,7 @@ const onSaved = () => {
     </main>
 
     <!-- 右侧滑出抽屉 -->
-    <div v-if="drawer" class="st-drawer-mask" @click.self="closeDrawer">
+    <div v-if="drawer" class="st-drawer-mask">
       <div class="st-drawer" role="dialog" aria-modal="true">
         <div class="st-drawer-head">
           <h3>{{ drawer.title }}</h3>
@@ -474,14 +480,15 @@ const onSaved = () => {
           <HeartbeatForm
             v-else-if="drawer.kind === 'heartbeat'"
             :initial="drawer.payload"
-            :tasks="tasks"
+            :channels="channels"
+            :templates="templates"
             :api="api"
             :notify="notify"
             @saved="onSaved"
             @cancel="closeDrawer"
             @token-issued="emit('token-issued', $event)"
           />
-          <LogDetailPanel v-else-if="drawer.kind === 'log-detail'" :detail="drawer.payload" :api="api" :notify="notify" @replayed="onSaved" @close="closeDrawer" />
+          <LogDetailPanel v-else-if="drawer.kind === 'log-detail'" :detail="drawer.payload" :tz-offset-min="settings.display_tz_offset_min" :api="api" :notify="notify" @replayed="onSaved" @close="closeDrawer" />
         </div>
       </div>
     </div>

@@ -15,6 +15,9 @@ import {
   runtimeChipText,
   fmtDuration,
   buildContractSummary,
+  formatUtcByOffset,
+  formatHeartbeatRoute,
+  tzLabel,
 } from '../shared/constants'
 import {
   useConsoleActions,
@@ -66,6 +69,24 @@ const clearDetail = () => {
 watch(() => props.tab, () => {
   clearDetail()
 })
+
+const liveDetailItem = computed(() => {
+  const d = detail.value
+  if (!d?.item || d.mode !== 'view') return d?.item ?? null
+  const id = d.item.id
+  if (props.tab === 'heartbeats') return props.heartbeats.find((x) => x.id === id) || d.item
+  if (props.tab === 'queue') return props.queue.find((x) => x.id === id) || d.item
+  return d.item
+})
+
+watch(
+  () => props.queue,
+  (list) => {
+    if (props.tab === 'queue' && detail.value?.mode === 'view' && detail.value.item) {
+      if (!list.some((x) => x.id === detail.value.item.id)) clearDetail()
+    }
+  },
+)
 
 const selectRow = async (item) => {
   detail.value = { mode: 'view', item }
@@ -264,13 +285,13 @@ const toggleQuickMaint = () => {
 
             <!-- 心跳列表 -->
             <table v-else-if="tab === 'heartbeats'" class="hb-table">
-              <thead><tr><th>名称</th><th>状态</th><th>任务/模板</th><th>最近上报</th></tr></thead>
+              <thead><tr><th>名称</th><th>状态</th><th>渠道/通知</th><th>最近上报</th></tr></thead>
               <tbody>
                 <tr v-for="h in heartbeats" :key="h.id" class="mx-tr" :class="{ selected: detail?.item?.id === h.id }" @click="selectRow(h)">
                   <td style="font-weight: 600">{{ h.name }}</td>
                   <td><span class="hb-tag" :class="h.status === 'up' ? 'ok' : h.status === 'down' ? 'err' : 'gray'">{{ h.status }}</span></td>
-                  <td class="hb-muted">{{ h.task_name }}/{{ h.template_name }}</td>
-                  <td class="hb-muted hb-tabular">{{ h.last_ping_at || '从未' }}</td>
+                  <td class="hb-muted">{{ formatHeartbeatRoute(h, channels) }} · {{ h.template_name || '内置通知' }}</td>
+                  <td class="hb-muted hb-tabular">{{ h.last_ping_at ? formatUtcByOffset(h.last_ping_at, settings.display_tz_offset_min) : '从未' }}</td>
                 </tr>
                 <tr v-if="!heartbeats.length"><td colspan="4" class="hb-muted" style="text-align: center; padding: 24px">暂无失联告警</td></tr>
               </tbody>
@@ -278,14 +299,14 @@ const toggleQuickMaint = () => {
 
             <!-- 队列列表 -->
             <table v-else-if="tab === 'queue'" class="hb-table">
-              <thead><tr><th>#</th><th>类型</th><th>标题</th><th>尝试</th><th>执行</th></tr></thead>
+              <thead><tr><th>#</th><th>类型</th><th>标题</th><th>尝试</th><th>执行 ({{ tzLabel(settings.display_tz_offset_min) }})</th></tr></thead>
               <tbody>
                 <tr v-for="q in queue" :key="q.id" class="mx-tr" :class="{ selected: detail?.item?.id === q.id }" @click="selectRow(q)">
                   <td class="hb-tabular">{{ q.id }}</td>
                   <td><span class="hb-tag" :class="q.kind === 'deferred' ? 'warn' : 'gray'">{{ q.kind }}</span> <span v-if="q.is_fallback" class="hb-tag fb">备</span></td>
                   <td>{{ q.title }}</td>
                   <td class="hb-tabular">{{ q.attempts }}/{{ q.max_retries }}</td>
-                  <td class="hb-muted hb-tabular">{{ q.next_retry_at }}</td>
+                  <td class="hb-muted hb-tabular">{{ formatUtcByOffset(q.next_retry_at, settings.display_tz_offset_min) }}</td>
                 </tr>
                 <tr v-if="!queue.length"><td colspan="5" class="hb-muted" style="text-align: center; padding: 24px">队列为空</td></tr>
               </tbody>
@@ -293,10 +314,10 @@ const toggleQuickMaint = () => {
 
             <!-- 日志列表 -->
             <table v-else-if="tab === 'logs'" class="hb-table">
-              <thead><tr><th>时间</th><th>渠道</th><th>标题</th><th>状态</th><th>ms</th></tr></thead>
+              <thead><tr><th>时间 ({{ tzLabel(settings.display_tz_offset_min) }})</th><th>渠道</th><th>标题</th><th>状态</th><th>ms</th></tr></thead>
               <tbody>
                 <tr v-for="l in logs" :key="l.id" class="mx-tr" :class="{ selected: detail?.item?.id === l.id }" @click="selectRow(l)">
-                  <td class="hb-muted hb-tabular" style="white-space: nowrap">{{ l.created_at }}</td>
+                  <td class="hb-muted hb-tabular" style="white-space: nowrap">{{ formatUtcByOffset(l.created_at, settings.display_tz_offset_min) }}</td>
                   <td>{{ l.channel }}</td>
                   <td>{{ l.title }}</td>
                   <td style="white-space: nowrap"><span class="hb-tag" :class="l.status === 'ok' ? 'ok' : 'err'">{{ l.status }}</span> <span v-if="l.is_fallback" class="hb-tag fb">备</span></td>
@@ -335,7 +356,7 @@ const toggleQuickMaint = () => {
               <ChannelForm v-if="tab === 'channels'" :initial="detail.item" :api="api" :notify="notify" @saved="onSaved" @cancel="clearDetail" />
               <TemplateForm v-else-if="tab === 'templates'" :initial="detail.item" :api="api" :notify="notify" @saved="onSaved" @cancel="clearDetail" />
               <TaskForm v-else-if="tab === 'tasks'" :initial="detail.item" :templates="templates" :channels="channels" :api="api" :notify="notify" @saved="onSaved" @cancel="clearDetail" @token-issued="emit('token-issued', $event)" />
-              <HeartbeatForm v-else-if="tab === 'heartbeats'" :initial="detail.item" :tasks="tasks" :api="api" :notify="notify" @saved="onSaved" @cancel="clearDetail" @token-issued="emit('token-issued', $event)" />
+              <HeartbeatForm v-else-if="tab === 'heartbeats'" :initial="detail.item" :channels="channels" :templates="templates" :api="api" :notify="notify" @saved="onSaved" @cancel="clearDetail" @token-issued="emit('token-issued', $event)" />
             </template>
 
             <TaskTestPanel v-else-if="detail.mode === 'test' && tab === 'tasks'" :task="detail.item" :api="api" :notify="notify" @close="clearDetail" />
@@ -397,37 +418,39 @@ const toggleQuickMaint = () => {
             <!-- 查看态：心跳 -->
             <div v-else-if="tab === 'heartbeats'" class="hb-form">
               <div class="hb-spread">
-                <strong style="font-size: 16px">{{ detail.item.name }}</strong>
-                <span class="hb-tag" :class="detail.item.status === 'up' ? 'ok' : detail.item.status === 'down' ? 'err' : 'gray'">{{ detail.item.status }}</span>
+                <strong style="font-size: 16px">{{ liveDetailItem.name }}</strong>
+                <span class="hb-tag" :class="liveDetailItem.status === 'up' ? 'ok' : liveDetailItem.status === 'down' ? 'err' : 'gray'">{{ liveDetailItem.status }}</span>
               </div>
-              <div v-if="detail.item.status === 'down' && detail.item.overdue_secs != null" class="hb-err hb-tabular">
-                当前已超时 {{ fmtDuration(detail.item.overdue_secs) }}
+              <div v-if="liveDetailItem.status === 'down' && liveDetailItem.overdue_secs != null" class="hb-err hb-tabular">
+                当前已超时 {{ fmtDuration(liveDetailItem.overdue_secs) }}
               </div>
-              <div class="hb-muted">{{ detail.item.task_name }} / {{ detail.item.template_name }} · {{ detail.item.interval_secs }}s + {{ detail.item.grace_secs }}s</div>
+              <div class="hb-muted">{{ formatHeartbeatRoute(liveDetailItem, channels) }} · {{ liveDetailItem.template_name || '内置通知' }} · {{ liveDetailItem.interval_secs }}s + {{ liveDetailItem.grace_secs }}s</div>
               <div class="hb-row">
-                <button class="hb-btn sm" @click="act.regenHeartbeatToken(detail.item)">重置令牌</button>
-                <button class="hb-btn primary sm" @click="openEdit(detail.item)">编辑</button>
-                <button class="hb-btn danger sm" @click="act.deleteHeartbeat(detail.item, clearDetail)">删除</button>
+                <button class="hb-btn sm" @click="act.testHeartbeat(liveDetailItem)">测试</button>
+                <button class="hb-btn sm" @click="act.regenHeartbeatToken(liveDetailItem)">重置令牌</button>
+                <button class="hb-btn primary sm" @click="openEdit(liveDetailItem)">编辑</button>
+                <button class="hb-btn danger sm" @click="act.deleteHeartbeat(liveDetailItem, clearDetail)">删除</button>
               </div>
             </div>
 
             <!-- 查看态：队列 -->
             <div v-else-if="tab === 'queue'" class="hb-form">
               <div class="hb-row">
-                <span class="hb-tabular"><strong>#{{ detail.item.id }}</strong></span>
-                <span class="hb-tag" :class="detail.item.kind === 'deferred' ? 'warn' : 'gray'">{{ detail.item.kind }}</span>
-                <span v-if="detail.item.is_fallback" class="hb-tag fb">备</span>
+                <span class="hb-tabular"><strong>#{{ liveDetailItem.id }}</strong></span>
+                <span class="hb-tag" :class="liveDetailItem.kind === 'deferred' ? 'warn' : 'gray'">{{ liveDetailItem.kind }}</span>
+                <span v-if="liveDetailItem.is_fallback" class="hb-tag fb">备</span>
+                <span class="hb-muted">{{ liveDetailItem.task_name || (liveDetailItem.task_id ? '#' + liveDetailItem.task_id : '失联告警') }}</span>
               </div>
-              <div style="font-weight: 600">{{ detail.item.title }}</div>
-              <pre class="hb-pre">{{ detail.item.body }}</pre>
-              <div v-if="detail.item.last_error" class="hb-err" style="font-size: 12px">{{ detail.item.last_error }}</div>
-              <button class="hb-btn danger sm" @click="act.cancelQueueItem(detail.item, clearDetail)">取消该队列条目</button>
+              <div style="font-weight: 600">{{ liveDetailItem.title }}</div>
+              <pre class="hb-pre">{{ liveDetailItem.body }}</pre>
+              <div v-if="liveDetailItem.last_error" class="hb-err" style="font-size: 12px">{{ liveDetailItem.last_error }}</div>
+              <button class="hb-btn danger sm" @click="act.cancelQueueItem(liveDetailItem, clearDetail)">取消该队列条目</button>
             </div>
 
             <!-- 查看态：日志 -->
             <template v-else-if="tab === 'logs'">
               <div v-if="!logDetailObj" class="hb-muted">加载完整正文…</div>
-              <LogDetailPanel v-else :detail="logDetailObj" :api="api" :notify="notify" @replayed="onSaved" @close="clearDetail" />
+              <LogDetailPanel v-else :detail="logDetailObj" :tz-offset-min="settings.display_tz_offset_min" :api="api" :notify="notify" @replayed="onSaved" @close="clearDetail" />
             </template>
           </div>
         </section>

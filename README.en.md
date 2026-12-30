@@ -16,7 +16,7 @@
 
 ---
 
-Hummingbird is a self-hosted notification gateway: a **4.4 MB** (Windows x64 `v0.4.1` measured, with 4 embedded console themes and local fonts; macOS arm64 baseline 3.0 MB) single binary that idles around **7–10 MB** RSS (budget `< 16 MB`) and runs comfortably on tiny boxes like a Raspberry Pi 3B+ (1 GB). Your scripts, cron jobs and monitors call one HTTP endpoint — `minijinja` templating, alert noise control, global maintenance mode, dead-man's-switch Heartbeats, 13-channel fan-out (with Markdown / SMTP HTML / webhook HMAC signing & custom headers / rate limiting / fallback), proxying, queue management and log search are all handled for you.
+Hummingbird is a self-hosted notification gateway: a **4.4 MB** (Windows x64 `v0.5.0` measured, with 4 embedded console themes and local fonts; macOS arm64 baseline 3.0 MB) single binary that idles around **7–10 MB** RSS (budget `< 16 MB`) and runs comfortably on tiny boxes like a Raspberry Pi 3B+ (1 GB). Your scripts, cron jobs and monitors call one HTTP endpoint — `minijinja` templating, alert noise control, global maintenance mode, dead-man's-switch Heartbeats, 13-channel fan-out (with Markdown / SMTP HTML / webhook HMAC signing & custom headers / rate limiting / fallback), proxying, queue management and log search are all handled for you.
 
 ## 📸 Screenshots (4 Built-in Switchable Themes)
 
@@ -51,7 +51,7 @@ The Web console ships with **4 distinct layout and interaction themes**. Click a
 | Metric | Target | Measured |
 |---|---|---|
 | Idle RSS | < 16 MB | **7.5 MB** (macOS arm64 baseline) / **7 MB** (Windows x64 `v0.4.1`, idle with no traffic) / **8.2–10.4 MB** (Windows x64 `v0.4.0`, console tour) |
-| Binary size (frontend embedded) | < 20 MB (~7 MB practical target) | **4.39 MB** (4,598,784 bytes, Windows x64 `v0.4.1` release) |
+| Binary size (frontend embedded) | < 20 MB (~7 MB practical target) | **4.42 MB** (4,637,184 bytes, Windows x64 `v0.5.0` release) |
 | Unit tests | — | **99/99** passed (0 warnings) |
 | Cross-platform HTTP E2E | — | **`tests/http_e2e.rs` 2/2** passed (incl. `503` concurrency cap) |
 
@@ -121,8 +121,8 @@ Configured per task in the web console (task form, editable any time): **retry c
 
 ## 💓 Heartbeats, Observability & Hot Backup
 
-- **Heartbeats (Dead Man's Switch)**: independent SHA-256 token endpoint `GET/POST /hb/<token>` bound to an existing task + template; sends `status="down"` once on timeout and `status="recovered"` on return ping.
-- **Global maintenance mode & draft preview**: `maintenance_mode` (`off`/`drop`/`defer`) with optional `maintenance_until` (switching back to `off` releases deferred items immediately); Templates page ships 3 alert presets and unsaved `POST /api/templates/preview`.
+- **Heartbeats (Dead Man's Switch)**: independent SHA-256 token endpoint `GET/POST /hb/<token>` decoupled from business tasks — pick **primary/fallback channels** directly and get clean built-in Markdown down/recovery cards out of the box (auto-degrades on plain-text channels; optional custom template receives 12 context variables). Fires `down` once per outage and `recovered` on return ping; re-enabling or rotating the token resets the timeout window without erasing `last_ping_at`; supports one-click `POST /api/heartbeats/:id/test`.
+- **Global display timezone & maintenance mode**: `display_tz_offset_min` (default `480`, `UTC+8`) formats built-in alert cards, channel tests and console timestamp columns while keeping UTC in SQLite; `maintenance_mode` (`off`/`drop`/`defer`) with optional `maintenance_until` (switching back to `off` releases deferred items immediately); Templates page ships 3 alert presets and unsaved `POST /api/templates/preview`.
 - **Full log details, search & replay**: `push_logs` stores `content_full` (legacy rows fall back to `content_brief`), exposed via `GET /api/messages?task=&channel=&status=&q=&page=`, `GET /api/messages/:id` and `POST /api/messages/:id/replay`.
 - **Prometheus metrics & config portability**: `GET /metrics` serves OpenMetrics text (no message bodies or secrets); `GET /api/settings/export` (masked by default; `?include_secrets=1` opt-in) and atomic single-transaction `POST /api/settings/import` enable migration.
 - **Streaming online hot backup**: download a consistent SQLite snapshot without stopping the server via Settings or `GET /api/settings/backup` (`VACUUM INTO`, streamed with `Content-Length`, temp file auto-cleaned).

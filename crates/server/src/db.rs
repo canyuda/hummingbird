@@ -5,7 +5,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::sync::Mutex;
 
 /// 当前代码支持的最高数据库 schema 版本（PRAGMA user_version）
-pub const CURRENT_SCHEMA_VERSION: i32 = 3;
+pub const CURRENT_SCHEMA_VERSION: i32 = 4;
 /// 默认界面主题与允许白名单（与前端 4 套外壳严格一致）
 pub const DEFAULT_UI_THEME: &str = "studio";
 pub const ALLOWED_UI_THEMES: &[&str] = &["studio", "hardware", "editorial", "matrix"];
@@ -162,11 +162,32 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 "#;
 
-/// 异步重试队列与到期索引（openspec add-push-retry 设计 §5.2）。
-/// 存完整渲染文本（push_logs 只有 80 字 brief 不够重发）；max_retries/base_ms 为入队时的任务配置快照。
+/// 异步重试队列与到期索引（v4：task_id 可空以承载独立失联告警延迟条目，format 保留 Markdown/Text）。
+/// 存完整渲染文本（push_logs 只有 80 字 brief 不够重发）；max_retries/base_ms 为入队时的配置快照。
 /// channel_id 无外键：渠道可中途被删，drain 时判终态失败而非阻塞清理。
-/// 单独拆出供全新建库与 migrate_v1 共用，避免 DDL 重复维护。
 const RETRY_QUEUE_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS retry_queue (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id       INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+    template_id   INTEGER,
+    channel_id    INTEGER,
+    title         TEXT NOT NULL,
+    body          TEXT NOT NULL,
+    attempts      INTEGER NOT NULL,
+    max_retries   INTEGER NOT NULL,
+    base_ms       INTEGER NOT NULL,
+    next_retry_at TEXT NOT NULL,
+    last_error    TEXT,
+    kind          TEXT NOT NULL DEFAULT 'retry',
+    is_fallback   INTEGER NOT NULL DEFAULT 0,
+    format        TEXT NOT NULL DEFAULT 'text',
+    created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_retry_queue_due ON retry_queue (next_retry_at);
+"#;
+
+/// 历史 v1 重试队列 DDL（供 migrate_v1 顺序升级使用，之后由 migrate_v4 重建为 v4）
+const RETRY_QUEUE_V1_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS retry_queue (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id       INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -179,15 +200,38 @@ CREATE TABLE IF NOT EXISTS retry_queue (
     base_ms       INTEGER NOT NULL,
     next_retry_at TEXT NOT NULL,
     last_error    TEXT,
-    kind          TEXT NOT NULL DEFAULT 'retry',
-    is_fallback   INTEGER NOT NULL DEFAULT 0,
     created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_retry_queue_due ON retry_queue (next_retry_at);
 "#;
 
-/// 失联告警（Heartbeat / Dead Man's Switch）表与状态索引，供全新建库与 migrate_v2 共用。
+/// 失联告警（Heartbeat / Dead Man's Switch）表与状态索引（v4：独立持有主/备渠道与可选自定义模板，新增 since_at 基准）。
 const HEARTBEATS_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS heartbeats (
+    id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id                   INTEGER NOT NULL,
+    name                      TEXT NOT NULL,
+    enabled                   INTEGER NOT NULL DEFAULT 1,
+    token_hash                TEXT NOT NULL UNIQUE,
+    token_prefix              TEXT NOT NULL,
+    template_id               INTEGER REFERENCES templates(id),
+    channel_ids_json          TEXT NOT NULL DEFAULT '[]',
+    fallback_channel_ids_json TEXT NOT NULL DEFAULT '[]',
+    interval_secs             INTEGER NOT NULL,
+    grace_secs                INTEGER NOT NULL DEFAULT 60,
+    status                    TEXT NOT NULL DEFAULT 'pending',
+    since_at                  TEXT NOT NULL DEFAULT (datetime('now')),
+    last_ping_at              TEXT,
+    last_alert_at             TEXT,
+    created_at                TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at                TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (user_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_heartbeats_enabled_status ON heartbeats (enabled, status);
+"#;
+
+/// 历史 v2 失联告警 DDL（供 migrate_v2 顺序升级使用，之后由 migrate_v4 重建为 v4）
+const HEARTBEATS_V2_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS heartbeats (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id       INTEGER NOT NULL,
@@ -338,9 +382,14 @@ fn apply_schema_and_migrations(conn: &mut Connection) -> Result<(), String> {
         tx.pragma_update(None, "user_version", 3)
             .map_err(|e| format!("set user_version=3: {e}"))?;
     }
-    // 未来新增 v4+ 迁移时：
-    // 1. 将 CURRENT_SCHEMA_VERSION 递增到 4；
-    // 2. 在此处追加 `if ver < 4 { migrate_v4(&tx)?; tx.pragma_update(None, "user_version", 4)?; }`；
+    if ver < 4 {
+        migrate_v4(&tx).map_err(|e| format!("migrate v4: {e}"))?;
+        tx.pragma_update(None, "user_version", 4)
+            .map_err(|e| format!("set user_version=4: {e}"))?;
+    }
+    // 未来新增 v5+ 迁移时：
+    // 1. 将 CURRENT_SCHEMA_VERSION 递增到 5；
+    // 2. 在此处追加 `if ver < 5 { migrate_v5(&tx)?; tx.pragma_update(None, "user_version", 5)?; }`；
     // 3. 若某迁移需要重建表并临时关闭 foreign_keys，须在事务外切换 PRAGMA foreign_keys（SQLite 在事务内会忽略该设置）。
 
     tx.commit().map_err(|e| format!("commit migration tx: {e}"))?;
@@ -350,7 +399,7 @@ fn apply_schema_and_migrations(conn: &mut Connection) -> Result<(), String> {
 /// v0 -> v1 迁移：兼容 v0.1.0–v0.1.4 旧库、v0.1.5 未打版本号存量库及中断的半迁移库。
 /// 全程幂等：仅补齐缺失的表/索引/列，保留既有数据与自定义重试配置。
 fn migrate_v1(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-    tx.execute_batch(RETRY_QUEUE_DDL)?;
+    tx.execute_batch(RETRY_QUEUE_V1_DDL)?;
     if !has_column(tx, "tasks", "retry_json")? {
         // 默认值引用 retry::DEFAULT_JSON（单一来源）
         let default_json = crate::retry::DEFAULT_JSON.replace('\'', "''");
@@ -389,7 +438,7 @@ fn migrate_v2(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     if !has_column(tx, "retry_queue", "kind")? {
         tx.execute_batch("ALTER TABLE retry_queue ADD COLUMN kind TEXT NOT NULL DEFAULT 'retry'")?;
     }
-    tx.execute_batch(HEARTBEATS_DDL)?;
+    tx.execute_batch(HEARTBEATS_V2_DDL)?;
     Ok(())
 }
 
@@ -410,6 +459,104 @@ fn migrate_v3(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     }
     if !has_column(tx, "retry_queue", "is_fallback")? {
         tx.execute_batch("ALTER TABLE retry_queue ADD COLUMN is_fallback INTEGER NOT NULL DEFAULT 0")?;
+    }
+    Ok(())
+}
+
+/// v3 -> v4 迁移（openspec decouple-heartbeat-channels-and-builtin-alert）：
+/// 1. 重建 heartbeats：移除 task_id，template_id 可空，新增 channel_ids_json/fallback_channel_ids_json/since_at；
+///    存量记录自动从原 (task_id, template_id) 绑定继承主备渠道，仅模板含 `heartbeat` 占位符时保留 template_id，否则置 NULL；
+/// 2. 重建 retry_queue：task_id 放宽为可空，新增 format 列（从模板格式回填，默认 'text'）。
+fn migrate_v4(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    if has_column(tx, "heartbeats", "task_id")? {
+        tx.execute_batch(
+            "CREATE TABLE heartbeats_v4 (
+                id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id                   INTEGER NOT NULL,
+                name                      TEXT NOT NULL,
+                enabled                   INTEGER NOT NULL DEFAULT 1,
+                token_hash                TEXT NOT NULL UNIQUE,
+                token_prefix              TEXT NOT NULL,
+                template_id               INTEGER REFERENCES templates(id),
+                channel_ids_json          TEXT NOT NULL DEFAULT '[]',
+                fallback_channel_ids_json TEXT NOT NULL DEFAULT '[]',
+                interval_secs             INTEGER NOT NULL,
+                grace_secs                INTEGER NOT NULL DEFAULT 60,
+                status                    TEXT NOT NULL DEFAULT 'pending',
+                since_at                  TEXT NOT NULL DEFAULT (datetime('now')),
+                last_ping_at              TEXT,
+                last_alert_at             TEXT,
+                created_at                TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at                TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE (user_id, name)
+            );
+            INSERT INTO heartbeats_v4 (
+                id, user_id, name, enabled, token_hash, token_prefix,
+                template_id, channel_ids_json, fallback_channel_ids_json,
+                interval_secs, grace_secs, status, since_at,
+                last_ping_at, last_alert_at, created_at, updated_at
+            )
+            SELECT h.id, h.user_id, h.name, h.enabled, h.token_hash, h.token_prefix,
+                   CASE
+                       WHEN tp.id IS NOT NULL AND (tp.title_tpl LIKE '%heartbeat%' OR tp.body_tpl LIKE '%heartbeat%')
+                           THEN h.template_id
+                       ELSE NULL
+                   END,
+                   COALESCE(
+                       tb.channel_ids_json,
+                       (SELECT tb2.channel_ids_json FROM task_bindings tb2 WHERE tb2.task_id = h.task_id ORDER BY tb2.id LIMIT 1),
+                       '[]'
+                   ),
+                   COALESCE(
+                       tb.fallback_channel_ids_json,
+                       (SELECT tb2.fallback_channel_ids_json FROM task_bindings tb2 WHERE tb2.task_id = h.task_id ORDER BY tb2.id LIMIT 1),
+                       '[]'
+                   ),
+                   h.interval_secs, h.grace_secs, h.status, h.created_at,
+                   h.last_ping_at, h.last_alert_at, h.created_at, h.updated_at
+            FROM heartbeats h
+            LEFT JOIN task_bindings tb ON tb.task_id = h.task_id AND tb.template_id = h.template_id
+            LEFT JOIN templates tp ON tp.id = h.template_id;
+            DROP TABLE heartbeats;
+            ALTER TABLE heartbeats_v4 RENAME TO heartbeats;
+            CREATE INDEX idx_heartbeats_enabled_status ON heartbeats (enabled, status);",
+        )?;
+    }
+
+    if !has_column(tx, "retry_queue", "format")? {
+        tx.execute_batch(
+            "CREATE TABLE retry_queue_v4 (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id       INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+                template_id   INTEGER,
+                channel_id    INTEGER,
+                title         TEXT NOT NULL,
+                body          TEXT NOT NULL,
+                attempts      INTEGER NOT NULL,
+                max_retries   INTEGER NOT NULL,
+                base_ms       INTEGER NOT NULL,
+                next_retry_at TEXT NOT NULL,
+                last_error    TEXT,
+                kind          TEXT NOT NULL DEFAULT 'retry',
+                is_fallback   INTEGER NOT NULL DEFAULT 0,
+                format        TEXT NOT NULL DEFAULT 'text',
+                created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            INSERT INTO retry_queue_v4 (
+                id, task_id, template_id, channel_id, title, body,
+                attempts, max_retries, base_ms, next_retry_at, last_error,
+                kind, is_fallback, format, created_at
+            )
+            SELECT q.id, q.task_id, q.template_id, q.channel_id, q.title, q.body,
+                   q.attempts, q.max_retries, q.base_ms, q.next_retry_at, q.last_error,
+                   q.kind, q.is_fallback,
+                   COALESCE((SELECT tp.format FROM templates tp WHERE tp.id = q.template_id), 'text'),
+                   q.created_at
+            FROM retry_queue q;
+            DROP TABLE retry_queue;
+            ALTER TABLE retry_queue_v4 RENAME TO retry_queue;
+            CREATE INDEX idx_retry_queue_due ON retry_queue (next_retry_at);",
+        )?;
     }
     Ok(())
 }
@@ -1080,7 +1227,7 @@ CREATE TABLE IF NOT EXISTS settings (
                  CREATE INDEX idx_retry_queue_due ON retry_queue (next_retry_at);"
             ))
             .unwrap();
-            conn.execute_batch(HEARTBEATS_DDL).unwrap();
+            conn.execute_batch(HEARTBEATS_V2_DDL).unwrap();
             conn.pragma_update(None, "user_version", 2).unwrap();
             conn.execute("INSERT INTO users (id, username, password_hash) VALUES (1, 'admin', 'h')", []).unwrap();
             conn.execute("INSERT INTO tasks (id, user_id, name, token_hash, token_prefix) VALUES (1, 1, 'k2', 'h2', 'hb_2')", []).unwrap();
@@ -1131,8 +1278,13 @@ CREATE TABLE IF NOT EXISTS settings (
                  ALTER TABLE push_logs ADD COLUMN content_full TEXT NOT NULL DEFAULT '';"
             ))
             .unwrap();
-            conn.execute_batch(RETRY_QUEUE_DDL).unwrap();
-            conn.execute_batch(HEARTBEATS_DDL).unwrap();
+            conn.execute_batch(RETRY_QUEUE_V1_DDL).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE retry_queue ADD COLUMN kind TEXT NOT NULL DEFAULT 'retry';
+                 ALTER TABLE retry_queue ADD COLUMN is_fallback INTEGER NOT NULL DEFAULT 0;",
+            )
+            .unwrap();
+            conn.execute_batch(HEARTBEATS_V2_DDL).unwrap();
             conn.execute("INSERT INTO settings (key, value) VALUES ('ui_theme', 'matrix')", []).unwrap();
             conn.pragma_update(None, "user_version", 2).unwrap();
             conn.execute("INSERT INTO users (id, username, password_hash) VALUES (1, 'admin', 'h')", []).unwrap();
@@ -1228,6 +1380,121 @@ CREATE TABLE IF NOT EXISTS settings (
                 .unwrap_err();
             assert!(is_constraint_err(&dup_err));
             assert!(!is_constraint_err(&rusqlite::Error::QueryReturnedNoRows));
+        });
+    }
+
+    #[test]
+    fn upgrade_from_v3_migrates_heartbeat_channels_heals_business_template_and_relaxes_queue() {
+        let tmp = TempPath::new("db-upgrade-v3");
+        {
+            let conn = Connection::open(tmp.as_str()).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            conn.execute_batch(V0_1_0_SCHEMA).unwrap();
+            let default_json = crate::retry::DEFAULT_JSON.replace('\'', "''");
+            let policy_default = crate::noise::DEFAULT_POLICY_JSON.replace('\'', "''");
+            conn.execute_batch(&format!(
+                "ALTER TABLE tasks ADD COLUMN retry_json TEXT NOT NULL DEFAULT '{default_json}';
+                 ALTER TABLE tasks ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{policy_default}';
+                 ALTER TABLE task_bindings ADD COLUMN fallback_channel_ids_json TEXT NOT NULL DEFAULT '[]';
+                 ALTER TABLE templates ADD COLUMN format TEXT NOT NULL DEFAULT 'text';
+                 ALTER TABLE push_logs ADD COLUMN retries INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE push_logs ADD COLUMN content_full TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE push_logs ADD COLUMN is_fallback INTEGER NOT NULL DEFAULT 0;"
+            ))
+            .unwrap();
+            conn.execute_batch(RETRY_QUEUE_V1_DDL).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE retry_queue ADD COLUMN kind TEXT NOT NULL DEFAULT 'retry';
+                 ALTER TABLE retry_queue ADD COLUMN is_fallback INTEGER NOT NULL DEFAULT 0;",
+            )
+            .unwrap();
+            conn.execute_batch(HEARTBEATS_V2_DDL).unwrap();
+            conn.execute("INSERT INTO settings (key, value) VALUES ('ui_theme', 'studio')", []).unwrap();
+            conn.pragma_update(None, "user_version", 3).unwrap();
+
+            conn.execute("INSERT INTO users (id, username, password_hash) VALUES (1, 'admin', 'h')", []).unwrap();
+            conn.execute("INSERT INTO channels (id, user_id, type, name, config_json) VALUES (3, 1, 'webhook', 'c3', '{}')", []).unwrap();
+            conn.execute("INSERT INTO channels (id, user_id, type, name, config_json) VALUES (4, 1, 'webhook', 'c4', '{}')", []).unwrap();
+            // 业务报表模板（不含 heartbeat 占位符）
+            conn.execute(
+                "INSERT INTO templates (id, user_id, name, title_tpl, body_tpl, format)
+                 VALUES (5, 1, '树莓派服务状态', '【{{ model }}】服务状态', 'body', 'markdown')",
+                [],
+            )
+            .unwrap();
+            // 专用心跳模板（含 heartbeat 占位符）
+            conn.execute(
+                "INSERT INTO templates (id, user_id, name, title_tpl, body_tpl, format)
+                 VALUES (6, 1, '心跳通知', '[{{ status }}] {{ heartbeat }}', '{{ at }}', 'markdown')",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO tasks (id, user_id, name, token_hash, token_prefix) VALUES (7, 1, 'pi4b', 'th7', 'hb7')", []).unwrap();
+            conn.execute(
+                "INSERT INTO task_bindings (task_id, template_id, channel_ids_json, fallback_channel_ids_json)
+                 VALUES (7, 5, '[4]', '[3]'), (7, 6, '[3]', '[4]')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO heartbeats (id, user_id, name, token_hash, token_prefix, task_id, template_id, interval_secs, grace_secs, created_at)
+                 VALUES (2, 1, 'test-biz', 'h2', 'p2', 7, 5, 60, 60, '2026-12-29 08:17:00'),
+                        (3, 1, 'test-hb', 'h3', 'p3', 7, 6, 120, 30, '2026-12-29 08:18:00')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO retry_queue (task_id, template_id, channel_id, title, body, attempts, max_retries, base_ms, next_retry_at)
+                 VALUES (7, 5, 4, 'qt', 'qb', 1, 3, 1000, datetime('now', '+60 seconds'))",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = init(tmp.as_str());
+        db.with_conn(|conn| {
+            assert_eq!(read_user_version(conn).unwrap(), 4);
+            assert!(!has_column(conn, "heartbeats", "task_id").unwrap());
+            assert!(has_column(conn, "heartbeats", "since_at").unwrap());
+            assert!(has_column(conn, "retry_queue", "format").unwrap());
+
+            let (tpl2, ch2, fb2, since2): (Option<i64>, String, String, String) = conn
+                .query_row(
+                    "SELECT template_id, channel_ids_json, fallback_channel_ids_json, since_at
+                     FROM heartbeats WHERE id = 2",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(tpl2, None); // 误绑业务模板自动治愈为内置通知
+            assert_eq!(ch2, "[4]");
+            assert_eq!(fb2, "[3]");
+            assert_eq!(since2, "2026-12-29 08:17:00");
+
+            let (tpl3, ch3, fb3): (Option<i64>, String, String) = conn
+                .query_row(
+                    "SELECT template_id, channel_ids_json, fallback_channel_ids_json
+                     FROM heartbeats WHERE id = 3",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(tpl3, Some(6)); // 含 heartbeat 的专用模板保留
+            assert_eq!(ch3, "[3]");
+            assert_eq!(fb3, "[4]");
+
+            let q_fmt: String = conn
+                .query_row("SELECT format FROM retry_queue WHERE title = 'qt'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(q_fmt, "markdown");
+            // 验证 retry_queue 可插入 task_id = NULL 的独立心跳延迟条目
+            conn.execute(
+                "INSERT INTO retry_queue (task_id, template_id, channel_id, title, body, attempts, max_retries, base_ms, next_retry_at, format)
+                 VALUES (NULL, NULL, 4, 'hb-q', 'b', 0, 0, 1000, datetime('now'), 'markdown')",
+                [],
+            )
+            .unwrap();
         });
     }
 }

@@ -17,6 +17,9 @@ import {
   fmtUptime,
   fmtDuration,
   buildContractSummary,
+  formatUtcByOffset,
+  formatHeartbeatRoute,
+  tzLabel,
 } from '../shared/constants'
 import {
   useConsoleActions,
@@ -96,7 +99,7 @@ const activeLever = computed(() => (props.maintState.active ? props.maintState.m
             <div>
               <div class="hw-title">{{ settings.site_title || '蜂鸟 Hummingbird' }}</div>
               <div class="hw-sub">
-                v{{ overview?.runtime?.version || '0.4.1' }} · DB v{{ overview?.runtime?.schema_version ?? 3 }} ·
+                v{{ overview?.runtime?.version || '0.5.0' }} · DB v{{ overview?.runtime?.schema_version ?? 4 }} ·
                 SQLite {{ fmtBytes(overview?.runtime?.db_bytes) }} · 运行 {{ fmtUptime(overview?.runtime?.uptime_secs) }}
               </div>
             </div>
@@ -291,7 +294,7 @@ const activeLever = computed(() => (props.maintState.active ? props.maintState.m
         <!-- 失联告警 -->
         <template v-else-if="tab === 'heartbeats'">
           <div v-if="isOpen('heartbeat', 'new')" class="hw-panel">
-            <HeartbeatForm :tasks="tasks" :api="api" :notify="notify" @saved="onSaved" @cancel="closeOpen" @token-issued="emit('token-issued', $event)" />
+            <HeartbeatForm :channels="channels" :templates="templates" :api="api" :notify="notify" @saved="onSaved" @cancel="closeOpen" @token-issued="emit('token-issued', $event)" />
           </div>
           <div v-for="h in heartbeats" :key="h.id" class="hw-panel">
             <div class="hb-spread">
@@ -300,16 +303,17 @@ const activeLever = computed(() => (props.maintState.active ? props.maintState.m
                 <strong>{{ h.name }}</strong>
                 <span class="hb-tag" :class="h.status === 'up' ? 'ok' : h.status === 'down' ? 'err' : 'gray'">{{ h.status }}</span>
                 <span v-if="h.status === 'down' && h.overdue_secs != null" class="hb-err hb-tabular">超时 {{ fmtDuration(h.overdue_secs) }}</span>
-                <span class="hb-muted">{{ h.task_name }} / {{ h.template_name }} · {{ h.interval_secs }}s+{{ h.grace_secs }}s</span>
+                <span class="hb-muted">{{ formatHeartbeatRoute(h, channels) }} · {{ h.template_name || '内置通知' }} · {{ h.interval_secs }}s+{{ h.grace_secs }}s · {{ h.last_ping_at ? formatUtcByOffset(h.last_ping_at, settings.display_tz_offset_min) : '从未上报' }}</span>
               </div>
               <div class="hb-row">
+                <button class="hb-btn sm" @click="act.testHeartbeat(h)">测试</button>
                 <button class="hb-btn sm" @click="act.regenHeartbeatToken(h)">重置令牌</button>
                 <button class="hb-btn sm" @click="toggleOpen('heartbeat', h.id)">{{ isOpen('heartbeat', h.id) ? '收起' : '编辑' }}</button>
                 <button class="hb-btn sm danger" @click="act.deleteHeartbeat(h)">删除</button>
               </div>
             </div>
             <div v-if="isOpen('heartbeat', h.id)" class="hw-accordion-body">
-              <HeartbeatForm :initial="h" :tasks="tasks" :api="api" :notify="notify" @saved="onSaved" @cancel="closeOpen" @token-issued="emit('token-issued', $event)" />
+              <HeartbeatForm :initial="h" :channels="channels" :templates="templates" :api="api" :notify="notify" @saved="onSaved" @cancel="closeOpen" @token-issued="emit('token-issued', $event)" />
             </div>
           </div>
           <div v-if="!heartbeats.length && !isOpen('heartbeat', 'new')" class="hw-panel hb-muted" style="text-align: center; padding: 26px">暂无失联告警</div>
@@ -324,7 +328,7 @@ const activeLever = computed(() => (props.maintState.active ? props.maintState.m
                 <span class="hb-tag" :class="q.kind === 'deferred' ? 'warn' : 'gray'">{{ q.kind }}</span>
                 <span v-if="q.is_fallback" class="hb-tag fb">备</span>
                 <span>{{ q.title }}</span>
-                <span class="hb-muted hb-tabular">尝试 {{ q.attempts }}/{{ q.max_retries }} · {{ q.next_retry_at }} UTC</span>
+                <span class="hb-muted hb-tabular">{{ q.task_name || (q.task_id ? '#' + q.task_id : '失联告警') }} · 尝试 {{ q.attempts }}/{{ q.max_retries }} · {{ formatUtcByOffset(q.next_retry_at, settings.display_tz_offset_min) }} {{ tzLabel(settings.display_tz_offset_min) }}</span>
               </div>
               <button class="hb-btn sm danger" @click="act.cancelQueueItem(q)">取消</button>
             </div>
@@ -363,12 +367,12 @@ const activeLever = computed(() => (props.maintState.active ? props.maintState.m
                 <span class="hw-led" :class="l.status === 'ok' ? 'ok' : 'err'" />
                 <strong>{{ l.title || '（无标题）' }}</strong>
                 <span v-if="l.is_fallback" class="hb-tag fb">备</span>
-                <span class="hb-muted">{{ l.task }} → {{ l.channel }} · {{ l.cost_ms }}ms · {{ l.created_at }}</span>
+                <span class="hb-muted">{{ l.task || (l.task_id ? '#' + l.task_id : '失联告警') }} → {{ l.channel }} · {{ l.cost_ms }}ms · {{ formatUtcByOffset(l.created_at, settings.display_tz_offset_min) }}</span>
               </div>
               <button class="hb-btn sm" @click="toggleLogDetail(l)">{{ isOpen('log', l.id) ? '收起' : '详情/重发' }}</button>
             </div>
             <div v-if="isOpen('log', l.id) && logDetails[l.id]" class="hw-accordion-body">
-              <LogDetailPanel :detail="logDetails[l.id]" :api="api" :notify="notify" @replayed="onSaved" @close="closeOpen" />
+              <LogDetailPanel :detail="logDetails[l.id]" :tz-offset-min="settings.display_tz_offset_min" :api="api" :notify="notify" @replayed="onSaved" @close="closeOpen" />
             </div>
           </div>
           <div v-if="!logs.length" class="hw-panel hb-muted" style="text-align: center; padding: 26px">暂无日志</div>

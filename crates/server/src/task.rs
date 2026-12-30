@@ -90,6 +90,16 @@ fn validate_bindings(tx: &Transaction<'_>, bindings: &[BindingInput]) -> Result<
                 b.template_id
             )));
         }
+        let primary_set: HashSet<i64> = b.channel_ids.iter().copied().collect();
+        if let Some(&dup) = b
+            .fallback_channel_ids
+            .iter()
+            .find(|cid| primary_set.contains(cid))
+        {
+            return Err(TaskError::BadRequest(format!(
+                "channel {dup} cannot be in both channel_ids and fallback_channel_ids"
+            )));
+        }
         for cid in b.channel_ids.iter().chain(b.fallback_channel_ids.iter()) {
             let ch_exists: i64 = tx
                 .query_row(
@@ -278,20 +288,6 @@ pub fn update_in_tx(tx: &Transaction<'_>, id: i64, patch: TaskUpdate<'_>) -> Res
     }
     if let Some(bindings) = patch.bindings.as_deref() {
         validate_bindings(tx, bindings)?;
-        let new_tpls: HashSet<i64> = bindings.iter().map(|b| b.template_id).collect();
-        let mut stmt = tx
-            .prepare("SELECT DISTINCT template_id FROM heartbeats WHERE task_id = ?1")
-            .expect("query heartbeat templates");
-        let hb_tpls: Vec<i64> = stmt
-            .query_map(params![id], |r| r.get(0))
-            .expect("map heartbeat templates")
-            .flatten()
-            .collect();
-        if hb_tpls.iter().any(|tid| !new_tpls.contains(tid)) {
-            return Err(TaskError::Conflict(
-                "cannot unbind template still referenced by heartbeats".into(),
-            ));
-        }
     }
     if let Some(name_raw) = patch.name {
         let name = name_raw.trim();
@@ -347,18 +343,6 @@ pub fn update(db: &Db, id: i64, patch: TaskUpdate<'_>) -> Result<(), TaskError> 
 
 pub fn delete(db: &Db, id: i64) -> Result<(), TaskError> {
     db.with_tx(|tx| {
-        let hb_refs: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM heartbeats WHERE task_id = ?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .expect("count heartbeat refs");
-        if hb_refs > 0 {
-            return Err(TaskError::Conflict(
-                "task is referenced by heartbeats; update or delete them first".into(),
-            ));
-        }
         tx.execute("DELETE FROM task_bindings WHERE task_id = ?1", params![id])
             .expect("delete task bindings");
         tx.execute("DELETE FROM tasks WHERE id = ?1", params![id])
@@ -676,6 +660,25 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, TaskError::BadRequest(_)));
 
+        // 主渠道与备用渠道互斥 → 400 且回滚
+        let err = update(
+            &tmp.db,
+            1,
+            TaskUpdate {
+                name: None,
+                enabled: None,
+                retry: None,
+                policy: None,
+                bindings: Some(vec![BindingInput {
+                    template_id: t1,
+                    channel_ids: vec![c1],
+                    fallback_channel_ids: vec![c1],
+                }]),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, TaskError::BadRequest(_)));
+
         // 越界 retry 或非法 policy 同时传 name → 400 且不部分写入 name
         let bad_retry = json!({"max": 11});
         let err = update(
@@ -793,16 +796,17 @@ mod tests {
             None,
         )
         .unwrap();
+        // 心跳已与任务彻底解耦：解绑模板与删除任务均不受心跳存在影响
         tmp.db.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO heartbeats (user_id, name, token_hash, token_prefix, task_id, template_id, interval_secs, grace_secs)
-                 VALUES (1, 'cron', 'h1', 'hb1', 1, ?1, 60, 10)",
-                params![t2],
+                "INSERT INTO heartbeats (user_id, name, token_hash, token_prefix, channel_ids_json, template_id, interval_secs, grace_secs)
+                 VALUES (1, 'cron', 'h1', 'hb1', ?1, ?2, 60, 10)",
+                params![json!([c1]).to_string(), t2],
             )
             .unwrap();
         });
 
-        let err = update(
+        assert!(update(
             &tmp.db,
             1,
             TaskUpdate {
@@ -817,17 +821,9 @@ mod tests {
                 }]),
             },
         )
-        .unwrap_err();
-        assert!(matches!(err, TaskError::Conflict(_)));
+        .is_ok());
 
-        // 原有两条绑定应完整保留
-        assert!(resolve_binding(&tmp.db, 1, &t2.to_string(), false).is_ok());
-
-        // 被心跳引用时禁止删除任务（409 Conflict），解除心跳引用后才允许删除
-        assert!(matches!(delete(&tmp.db, 1), Err(TaskError::Conflict(_))));
-        tmp.db.with_conn(|conn| {
-            conn.execute("DELETE FROM heartbeats WHERE task_id = 1", []).unwrap();
-        });
+        assert!(resolve_binding(&tmp.db, 1, &t2.to_string(), false).is_err());
         assert!(delete(&tmp.db, 1).is_ok());
     }
 

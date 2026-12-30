@@ -16,6 +16,70 @@ pub const DEFAULT_POLICY_JSON: &str = r#"{"cooldown_secs":0,"quiet_hours":null}"
 pub const MAX_COOLDOWN_SECS: i64 = 86_400; // 最长去重冷却 24 小时
 const MIN_TZ_OFFSET: i64 = -720; // UTC-12:00
 const MAX_TZ_OFFSET: i64 = 840; // UTC+14:00
+/// 全站显示时区默认偏移（分钟，默认 UTC+8 = 480）
+pub const DEFAULT_DISPLAY_TZ_OFFSET_MIN: i64 = 480;
+pub const DEFAULT_DISPLAY_TZ_OFFSET_MIN_STR: &str = "480";
+
+/// 校验全局显示时区偏移（整数或数字字符串，单位分钟，-720..=840）
+pub fn validate_display_tz_offset(v: &Value) -> Result<String, String> {
+    let parsed = match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    match parsed {
+        Some(m) if (MIN_TZ_OFFSET..=MAX_TZ_OFFSET).contains(&m) => Ok(m.to_string()),
+        _ => Err(format!(
+            "display_tz_offset_min must be an integer in {MIN_TZ_OFFSET}..={MAX_TZ_OFFSET}"
+        )),
+    }
+}
+
+/// 读取 settings 中的全局显示时区偏移（缺省或损坏回退 DEFAULT_DISPLAY_TZ_OFFSET_MIN）
+pub fn load_display_tz_offset_min(db: &Db) -> i64 {
+    db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = 'display_tz_offset_min'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|m| (MIN_TZ_OFFSET..=MAX_TZ_OFFSET).contains(m))
+        .unwrap_or(DEFAULT_DISPLAY_TZ_OFFSET_MIN)
+    })
+}
+
+/// 生成时区标签，如 `UTC`、`UTC+8`、`UTC+5:30`、`UTC-5`
+pub fn tz_label(offset_min: i64) -> String {
+    if offset_min == 0 {
+        return "UTC".into();
+    }
+    let sign = if offset_min > 0 { '+' } else { '-' };
+    let abs = offset_min.abs();
+    let h = abs / 60;
+    let m = abs % 60;
+    if m == 0 {
+        format!("UTC{sign}{h}")
+    } else {
+        format!("UTC{sign}{h}:{m:02}")
+    }
+}
+
+/// 将库内 UTC 时间字符串（`YYYY-MM-DD HH:MM:SS`）按整数分钟偏移转换为本地显示时间字符串
+pub fn shift_utc_str(utc_str: &str, offset_min: i64) -> String {
+    let Ok(dt) = chrono::NaiveDateTime::parse_from_str(utc_str.trim(), "%Y-%m-%d %H:%M:%S") else {
+        return utc_str.to_string();
+    };
+    (dt + chrono::Duration::minutes(offset_min))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
+/// 将库内 UTC 时间字符串格式化为 `YYYY-MM-DD HH:MM:SS (UTC+8)`
+pub fn format_utc_with_tz(utc_str: &str, offset_min: i64) -> String {
+    format!("{} ({})", shift_utc_str(utc_str, offset_min), tz_label(offset_min))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuietAction {
@@ -672,5 +736,25 @@ mod tests {
         }))
         .is_err());
         assert_eq!(TaskPolicy::from_stored("corrupt"), TaskPolicy::default());
+    }
+
+    #[test]
+    fn display_tz_offset_validation_and_formatting() {
+        assert_eq!(validate_display_tz_offset(&json!(480)), Ok("480".into()));
+        assert_eq!(validate_display_tz_offset(&json!("0")), Ok("0".into()));
+        assert_eq!(validate_display_tz_offset(&json!(-720)), Ok("-720".into()));
+        assert_eq!(validate_display_tz_offset(&json!(840)), Ok("840".into()));
+        assert!(validate_display_tz_offset(&json!(841)).is_err());
+        assert!(validate_display_tz_offset(&json!(-721)).is_err());
+        assert!(validate_display_tz_offset(&json!("abc")).is_err());
+        assert_eq!(tz_label(0), "UTC");
+        assert_eq!(tz_label(480), "UTC+8");
+        assert_eq!(tz_label(330), "UTC+5:30");
+        assert_eq!(tz_label(-300), "UTC-5");
+        assert_eq!(
+            format_utc_with_tz("2026-12-29 09:52:43", 480),
+            "2026-12-29 17:52:43 (UTC+8)"
+        );
+        assert_eq!(shift_utc_str("not-a-date", 480), "not-a-date");
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "hummingbird"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 description = "Hummingbird - minimal multi-channel message push gateway"
 license = "MIT"

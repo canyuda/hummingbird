@@ -1,8 +1,8 @@
 <!-- 共享设置面板（7 张卡片）：界面主题风格 / 站点品牌与保留策略 / 全局维护模式 / 修改管理员密码 / 活跃会话 / 配置导入导出 / 在线 SQLite 热备份 -->
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import HbIcon from '../HbIcon.vue'
-import { UI_THEMES, THEME_ACCENTS, normalizeThemeId } from '../../shared/constants'
+import { UI_THEMES, THEME_ACCENTS, DISPLAY_TZ_OPTIONS, tzLabel, normalizeThemeId } from '../../shared/constants'
 
 const props = defineProps({
   settings: { type: Object, required: true },
@@ -43,6 +43,11 @@ const restoreThemeAccent = async () => {
   }
 }
 
+const hasCustomTzOption = computed(() => {
+  const cur = String(props.settings.display_tz_offset_min ?? '480')
+  return !DISPLAY_TZ_OPTIONS.some((o) => o.value === cur)
+})
+
 const saveSite = async () => {
   savingSite.value = true
   try {
@@ -52,6 +57,7 @@ const saveSite = async () => {
       site_icon: props.settings.site_icon ?? '',
       theme_color: props.settings.theme_color,
       log_retention_days: String(props.settings.log_retention_days ?? ''),
+      display_tz_offset_min: String(props.settings.display_tz_offset_min ?? '480'),
     })
     props.notify('站点与保留策略已保存')
     emit('saved')
@@ -288,6 +294,17 @@ onMounted(loadSessions)
         <label class="hb-field">
           <span>日志保留天数（1–3650）</span>
           <input v-model="settings.log_retention_days" class="hb-input" type="number" min="1" max="3650" />
+        </label>
+        <label class="hb-field">
+          <span>全局显示时区（内置通知卡片与管理台时间）</span>
+          <select v-model="settings.display_tz_offset_min" class="hb-select">
+            <option v-if="hasCustomTzOption" :value="String(settings.display_tz_offset_min)">
+              {{ tzLabel(settings.display_tz_offset_min) }}（自定义偏移 {{ settings.display_tz_offset_min }} 分钟）
+            </option>
+            <option v-for="o in DISPLAY_TZ_OPTIONS" :key="o.value" :value="o.value">
+              {{ o.label }}
+            </option>
+          </select>
         </label>
       </div>
       <div class="hb-row" style="margin-top: 14px">

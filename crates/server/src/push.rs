@@ -6,11 +6,13 @@
 // 依次执行：绑定校验 → minijinja 渲染 → 去重冷却 → 静默时段 → 主渠道并行投递(含限频/重试) → 备用降级。
 
 use crate::api_auth::{err, Resp};
+use crate::channels::OutMessage;
 use crate::delivery::{self, DeliveryOutcome};
 use crate::http::ReqCtx;
 use crate::noise::{self, MaintenanceWindow, SuppressionDecision, SuppressionReason};
 use crate::push_log::{self, BatchRecorder, LogEntry};
 use crate::queue;
+use crate::retry::RetryPolicy;
 use crate::task::{self, Task};
 use crate::tmpl;
 use crate::AppState;
@@ -26,26 +28,313 @@ struct SendItem {
     dedup_key: Option<String>,
 }
 
-/// 供心跳失联/恢复等内部路径复用现有任务与模板投递链路
-pub fn trigger_internal_push(
+/// 共享渠道组投递助手：供业务任务推送与独立失联告警共用。
+/// 完整覆盖主渠道并行发送、渠道缺失/停用记录、限频入队、异步重试入队、主全败按序降级备用渠道与 BatchRecorder 终态落库。
+#[allow(clippy::too_many_arguments)]
+pub fn deliver_channel_group(
     state: &Arc<AppState>,
-    task_id: i64,
-    template_id: i64,
-    variables: Value,
-    dedup_key: Option<String>,
+    owner_task_id: Option<i64>,
+    template_id: Option<i64>,
+    channel_ids: &[i64],
+    fallback_channel_ids: &[i64],
+    msg: &OutMessage,
+    retry: &RetryPolicy,
+    msg_idx: usize,
+    template_ref: &str,
+    batch: &mut BatchRecorder,
+) -> Vec<Value> {
+    let mut results = Vec::new();
+    let mut enabled_chans = Vec::new();
+    for cid in channel_ids {
+        match delivery::load_channel(&state.db, *cid, false) {
+            Some(ch) => enabled_chans.push(ch),
+            None => {
+                let missing = DeliveryOutcome::missing(*cid);
+                batch.record(
+                    &state.db,
+                    LogEntry {
+                        task_id: owner_task_id,
+                        template_id,
+                        channel_id: *cid,
+                        title: &msg.title,
+                        body: &msg.body,
+                        ok: false,
+                        via_proxy: false,
+                        error: missing.error.as_deref(),
+                        cost_ms: 0,
+                        retries: 0,
+                        is_fallback: false,
+                    },
+                );
+                results.push(missing.to_push_result_json(msg_idx, template_ref));
+            }
+        }
+    }
+
+    let handles: Vec<_> = enabled_chans
+        .into_iter()
+        .map(|ch| {
+            let st = Arc::clone(state);
+            let msg = msg.clone();
+            let policy = retry.clone();
+            std::thread::spawn(move || {
+                let _guard = st.inflight.enter();
+                delivery::deliver_sync(&*st.sender, Some(&st.rate_limiter), ch, &msg, &policy)
+            })
+        })
+        .collect();
+
+    let mut primary_succeeded = false;
+    let mut primary_pending_queue = false;
+
+    for handle in handles {
+        let outcome = handle.join().expect("channel thread");
+
+        // 渠道级限频拦截 → 入队 deferred，避免触发上游限流封禁
+        if let Some(wait) = outcome.rate_limited_wait {
+            let next_at = queue::utc_after_duration(wait);
+            queue::enqueue_deferred(
+                &state.db,
+                owner_task_id,
+                template_id,
+                outcome.channel_id,
+                msg,
+                &next_at,
+                delivery::RATE_LIMITED_ERR,
+                retry,
+                false,
+            );
+            state.scheduler.wake();
+            primary_pending_queue = true;
+            results.push(json!({
+                "msg": msg_idx,
+                "template": template_ref,
+                "channel": outcome.channel_name,
+                "status": "deferred",
+                "deferred_until": next_at,
+                "retries": 0,
+                "error": delivery::RATE_LIMITED_ERR,
+            }));
+            continue;
+        }
+
+        // async 模式首发失败 → 入队，终态日志与最终 retries 由 queue::drain 写
+        if !outcome.ok && retry.active() && retry.is_async() {
+            queue::enqueue_retry(
+                &state.db,
+                owner_task_id,
+                template_id,
+                outcome.channel_id,
+                msg,
+                outcome.error.as_deref(),
+                retry,
+                false,
+            );
+            state.scheduler.wake();
+            primary_pending_queue = true;
+            results.push(json!({
+                "msg": msg_idx,
+                "template": template_ref,
+                "channel": outcome.channel_name,
+                "status": "retrying",
+                "via_proxy": outcome.via_proxy,
+                "retries": 0,
+                "error": outcome.error,
+                "cost_ms": outcome.cost_ms,
+            }));
+            continue;
+        }
+
+        if outcome.ok {
+            primary_succeeded = true;
+        }
+        batch.record(
+            &state.db,
+            LogEntry {
+                task_id: owner_task_id,
+                template_id,
+                channel_id: outcome.channel_id,
+                title: &msg.title,
+                body: &msg.body,
+                ok: outcome.ok,
+                via_proxy: outcome.via_proxy,
+                error: outcome.error.as_deref(),
+                cost_ms: outcome.cost_ms,
+                retries: outcome.retries as i64,
+                is_fallback: false,
+            },
+        );
+        results.push(outcome.to_push_result_json(msg_idx, template_ref));
+    }
+
+    // 主备降级：仅当所有主渠道均终态失败（无成功、无异步/限频入队）时依次尝试备用渠道
+    if !primary_succeeded && !primary_pending_queue && !fallback_channel_ids.is_empty() {
+        for fb_cid in fallback_channel_ids {
+            let Some(ch) = delivery::load_channel(&state.db, *fb_cid, false) else {
+                let missing = DeliveryOutcome::missing(*fb_cid);
+                batch.record(
+                    &state.db,
+                    LogEntry {
+                        task_id: owner_task_id,
+                        template_id,
+                        channel_id: *fb_cid,
+                        title: &msg.title,
+                        body: &msg.body,
+                        ok: false,
+                        via_proxy: false,
+                        error: missing.error.as_deref(),
+                        cost_ms: 0,
+                        retries: 0,
+                        is_fallback: true,
+                    },
+                );
+                let mut r = missing.to_push_result_json(msg_idx, template_ref);
+                r["fallback"] = json!(true);
+                results.push(r);
+                continue;
+            };
+
+            let _guard = state.inflight.enter();
+            let outcome =
+                delivery::deliver_sync(&*state.sender, Some(&state.rate_limiter), ch, msg, retry);
+            if let Some(wait) = outcome.rate_limited_wait {
+                let next_at = queue::utc_after_duration(wait);
+                queue::enqueue_deferred(
+                    &state.db,
+                    owner_task_id,
+                    template_id,
+                    outcome.channel_id,
+                    msg,
+                    &next_at,
+                    delivery::RATE_LIMITED_ERR,
+                    retry,
+                    true,
+                );
+                state.scheduler.wake();
+                results.push(json!({
+                    "msg": msg_idx,
+                    "template": template_ref,
+                    "channel": outcome.channel_name,
+                    "status": "deferred",
+                    "fallback": true,
+                    "deferred_until": next_at,
+                    "retries": 0,
+                    "error": delivery::RATE_LIMITED_ERR,
+                }));
+                break;
+            }
+            batch.record(
+                &state.db,
+                LogEntry {
+                    task_id: owner_task_id,
+                    template_id,
+                    channel_id: outcome.channel_id,
+                    title: &msg.title,
+                    body: &msg.body,
+                    ok: outcome.ok,
+                    via_proxy: outcome.via_proxy,
+                    error: outcome.error.as_deref(),
+                    cost_ms: outcome.cost_ms,
+                    retries: outcome.retries as i64,
+                    is_fallback: true,
+                },
+            );
+            let mut r = outcome.to_push_result_json(msg_idx, template_ref);
+            r["fallback"] = json!(true);
+            results.push(r);
+            if outcome.ok {
+                break;
+            }
+        }
+    }
+
+    results
+}
+
+/// 独立失联告警投递入口（不借道业务 Task）：遵循全局维护 drop/defer、默认同步重试、限频入队与主备降级
+pub fn deliver_heartbeat_notification(
+    state: &Arc<AppState>,
+    template_id: Option<i64>,
+    channel_ids: &[i64],
+    fallback_channel_ids: &[i64],
+    msg: &OutMessage,
 ) -> Resp {
-    let Some(task) = task::load_by_id(&state.db, task_id) else {
-        return err(404, "task not found");
-    };
-    do_push(
+    if let Err(msg_err) = tmpl::validate_size(msg) {
+        return err(400, msg_err);
+    }
+    if channel_ids.is_empty() {
+        return err(400, "no channels bound");
+    }
+    let maint = MaintenanceWindow::load(&state.db);
+    let now_utc = chrono::Utc::now();
+    if maint.is_active_at(now_utc) {
+        match maint.mode {
+            noise::MaintenanceMode::Drop => {
+                return (
+                    200,
+                    json!({
+                        "ok": false,
+                        "results": [{"status": "silenced", "reason": "maintenance", "retries": 0}]
+                    }),
+                    None,
+                );
+            }
+            noise::MaintenanceMode::Defer => {
+                let until_utc = maint
+                    .until
+                    .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+                    .unwrap_or_else(|| {
+                        (now_utc + chrono::Duration::hours(1))
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string()
+                    });
+                let retry = RetryPolicy::default();
+                for cid in channel_ids {
+                    queue::enqueue_maintenance_deferred(
+                        &state.db,
+                        None,
+                        template_id,
+                        *cid,
+                        msg,
+                        &until_utc,
+                        &retry,
+                    );
+                }
+                state.scheduler.wake();
+                return (
+                    200,
+                    json!({
+                        "ok": false,
+                        "results": [{
+                            "status": "deferred",
+                            "reason": "maintenance",
+                            "deferred_until": until_utc,
+                            "retries": 0
+                        }]
+                    }),
+                    None,
+                );
+            }
+            noise::MaintenanceMode::Off => {}
+        }
+    }
+    let retry = RetryPolicy::default();
+    let mut batch = BatchRecorder::new();
+    let results = deliver_channel_group(
         state,
-        &task,
-        &[SendItem {
-            template_ref: template_id.to_string(),
-            variables,
-            dedup_key,
-        }],
-    )
+        None,
+        template_id,
+        channel_ids,
+        fallback_channel_ids,
+        msg,
+        &retry,
+        0,
+        "",
+        &mut batch,
+    );
+    push_log::maybe_cleanup(&state.db);
+    let ok = results.iter().any(|r| r["status"] == "ok");
+    (200, json!({"ok": ok, "batch_id": batch.batch_id(), "results": results}), None)
 }
 
 /// 执行一次推送调用
@@ -171,8 +460,8 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
                 for cid in &binding.channel_ids {
                     queue::enqueue_maintenance_deferred(
                         &state.db,
-                        task.id,
-                        binding.template_id,
+                        Some(task.id),
+                        Some(binding.template_id),
                         *cid,
                         &msg,
                         &until_utc,
@@ -197,8 +486,8 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
                 for cid in &binding.channel_ids {
                     queue::enqueue_deferred(
                         &state.db,
-                        task.id,
-                        binding.template_id,
+                        Some(task.id),
+                        Some(binding.template_id),
                         *cid,
                         &msg,
                         &until_utc,
@@ -220,211 +509,20 @@ fn do_push(state: &Arc<AppState>, task: &Task, items: &[SendItem]) -> Resp {
             SuppressionDecision::Deliver => {}
         }
 
-        // 3) 主渠道：先短锁拆分可用与缺失/停用渠道
-        let mut enabled_chans = Vec::new();
-        for cid in &binding.channel_ids {
-            match delivery::load_channel(&state.db, *cid, false) {
-                Some(ch) => enabled_chans.push(ch),
-                None => {
-                    let missing = DeliveryOutcome::missing(*cid);
-                    batch.record(
-                        &state.db,
-                        LogEntry {
-                            task_id: task.id,
-                            template_id: binding.template_id,
-                            channel_id: *cid,
-                            title: &msg.title,
-                            body: &msg.body,
-                            ok: false,
-                            via_proxy: false,
-                            error: missing.error.as_deref(),
-                            cost_ms: 0,
-                            retries: 0,
-                            is_fallback: false,
-                        },
-                    );
-                    results.push(missing.to_push_result_json(msg_idx, &item.template_ref));
-                }
-            }
-        }
-
-        let handles: Vec<_> = enabled_chans
-            .into_iter()
-            .map(|ch| {
-                let st = Arc::clone(state);
-                let msg = msg.clone();
-                let policy = task.retry.clone();
-                std::thread::spawn(move || {
-                    let _guard = st.inflight.enter();
-                    delivery::deliver_sync(&*st.sender, Some(&st.rate_limiter), ch, &msg, &policy)
-                })
-            })
-            .collect();
-
-        let mut primary_succeeded = false;
-        let mut primary_pending_queue = false;
-
-        for handle in handles {
-            let outcome = handle.join().expect("channel thread");
-
-            // 渠道级限频拦截 → 入队 deferred，避免触发上游限流封禁
-            if let Some(wait) = outcome.rate_limited_wait {
-                let next_at = queue::utc_after_duration(wait);
-                queue::enqueue_deferred(
-                    &state.db,
-                    task.id,
-                    binding.template_id,
-                    outcome.channel_id,
-                    &msg,
-                    &next_at,
-                    delivery::RATE_LIMITED_ERR,
-                    &task.retry,
-                    false,
-                );
-                state.scheduler.wake();
-                primary_pending_queue = true;
-                results.push(json!({
-                    "msg": msg_idx,
-                    "template": item.template_ref,
-                    "channel": outcome.channel_name,
-                    "status": "deferred",
-                    "deferred_until": next_at,
-                    "retries": 0,
-                    "error": delivery::RATE_LIMITED_ERR,
-                }));
-                continue;
-            }
-
-            // async 模式首发失败 → 入队，终态日志与最终 retries 由 queue::drain 写
-            if !outcome.ok && task.retry.active() && task.retry.is_async() {
-                queue::enqueue_retry(
-                    &state.db,
-                    task.id,
-                    binding.template_id,
-                    outcome.channel_id,
-                    &msg,
-                    outcome.error.as_deref(),
-                    &task.retry,
-                    false,
-                );
-                state.scheduler.wake();
-                primary_pending_queue = true;
-                results.push(json!({
-                    "msg": msg_idx,
-                    "template": item.template_ref,
-                    "channel": outcome.channel_name,
-                    "status": "retrying",
-                    "via_proxy": outcome.via_proxy,
-                    "retries": 0,
-                    "error": outcome.error,
-                    "cost_ms": outcome.cost_ms,
-                }));
-                continue;
-            }
-
-            if outcome.ok {
-                primary_succeeded = true;
-            }
-            batch.record(
-                &state.db,
-                LogEntry {
-                    task_id: task.id,
-                    template_id: binding.template_id,
-                    channel_id: outcome.channel_id,
-                    title: &msg.title,
-                    body: &msg.body,
-                    ok: outcome.ok,
-                    via_proxy: outcome.via_proxy,
-                    error: outcome.error.as_deref(),
-                    cost_ms: outcome.cost_ms,
-                    retries: outcome.retries as i64,
-                    is_fallback: false,
-                },
-            );
-            results.push(outcome.to_push_result_json(msg_idx, &item.template_ref));
-        }
-
-        // 4) 主备降级：仅当所有主渠道均终态失败（无成功、无异步/限频入队）时依次尝试备用渠道
-        if !primary_succeeded && !primary_pending_queue && !binding.fallback_channel_ids.is_empty()
-        {
-            for fb_cid in &binding.fallback_channel_ids {
-                let Some(ch) = delivery::load_channel(&state.db, *fb_cid, false) else {
-                    let missing = DeliveryOutcome::missing(*fb_cid);
-                    batch.record(
-                        &state.db,
-                        LogEntry {
-                            task_id: task.id,
-                            template_id: binding.template_id,
-                            channel_id: *fb_cid,
-                            title: &msg.title,
-                            body: &msg.body,
-                            ok: false,
-                            via_proxy: false,
-                            error: missing.error.as_deref(),
-                            cost_ms: 0,
-                            retries: 0,
-                            is_fallback: true,
-                        },
-                    );
-                    let mut r = missing.to_push_result_json(msg_idx, &item.template_ref);
-                    r["fallback"] = json!(true);
-                    results.push(r);
-                    continue;
-                };
-
-                let _guard = state.inflight.enter();
-                let outcome =
-                    delivery::deliver_sync(&*state.sender, Some(&state.rate_limiter), ch, &msg, &task.retry);
-                if let Some(wait) = outcome.rate_limited_wait {
-                    let next_at = queue::utc_after_duration(wait);
-                    queue::enqueue_deferred(
-                        &state.db,
-                        task.id,
-                        binding.template_id,
-                        outcome.channel_id,
-                        &msg,
-                        &next_at,
-                        delivery::RATE_LIMITED_ERR,
-                        &task.retry,
-                        true,
-                    );
-                    state.scheduler.wake();
-                    results.push(json!({
-                        "msg": msg_idx,
-                        "template": item.template_ref,
-                        "channel": outcome.channel_name,
-                        "status": "deferred",
-                        "fallback": true,
-                        "deferred_until": next_at,
-                        "retries": 0,
-                        "error": delivery::RATE_LIMITED_ERR,
-                    }));
-                    break;
-                }
-                batch.record(
-                    &state.db,
-                    LogEntry {
-                        task_id: task.id,
-                        template_id: binding.template_id,
-                        channel_id: outcome.channel_id,
-                        title: &msg.title,
-                        body: &msg.body,
-                        ok: outcome.ok,
-                        via_proxy: outcome.via_proxy,
-                        error: outcome.error.as_deref(),
-                        cost_ms: outcome.cost_ms,
-                        retries: outcome.retries as i64,
-                        is_fallback: true,
-                    },
-                );
-                let mut r = outcome.to_push_result_json(msg_idx, &item.template_ref);
-                r["fallback"] = json!(true);
-                results.push(r);
-                if outcome.ok {
-                    break;
-                }
-            }
-        }
+        // 3) 并行主渠道投递 + 限频/异步入队 + 主全败按序备用降级
+        let mut item_results = deliver_channel_group(
+            state,
+            Some(task.id),
+            Some(binding.template_id),
+            &binding.channel_ids,
+            &binding.fallback_channel_ids,
+            &msg,
+            &task.retry,
+            msg_idx,
+            &item.template_ref,
+            &mut batch,
+        );
+        results.append(&mut item_results);
     }
 
     push_log::maybe_cleanup(&state.db);

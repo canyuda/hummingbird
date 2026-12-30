@@ -197,7 +197,7 @@ pub fn channels_delete(state: &AppState, id: i64) -> Resp {
         let mut stmt = tx
             .prepare("SELECT channel_ids_json, fallback_channel_ids_json FROM task_bindings")
             .expect("query task_bindings");
-        let referenced = stmt
+        let task_ref = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .expect("map task_bindings")
             .flatten()
@@ -205,8 +205,22 @@ pub fn channels_delete(state: &AppState, id: i64) -> Resp {
                 channel_ids_contain(&primary, id) || channel_ids_contain(&fallback, id)
             });
         drop(stmt);
-        if referenced {
-            return Err(err(409, "channel is referenced by tasks; unbind first"));
+        let mut hb_stmt = tx
+            .prepare("SELECT channel_ids_json, fallback_channel_ids_json FROM heartbeats")
+            .expect("query heartbeats");
+        let hb_ref = hb_stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .expect("map heartbeats")
+            .flatten()
+            .any(|(primary, fallback)| {
+                channel_ids_contain(&primary, id) || channel_ids_contain(&fallback, id)
+            });
+        drop(hb_stmt);
+        if task_ref || hb_ref {
+            return Err(err(
+                409,
+                "channel is referenced by tasks or heartbeats; unbind first",
+            ));
         }
         tx.execute("DELETE FROM channels WHERE id = ?1", params![id])
             .expect("delete channel");
@@ -218,11 +232,13 @@ pub fn channels_delete(state: &AppState, id: i64) -> Resp {
 
 /// 渠道测试：锁外单次发送（允许测试停用渠道以验证连通性，设计 §6）
 pub fn channels_test(state: &AppState, id: i64) -> Resp {
+    let offset_min = noise::load_display_tz_offset_min(&state.db);
+    let now_utc = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let msg = OutMessage::text(
         "蜂鸟测试消息",
         format!(
             "渠道 #{id} 连通性测试，时间 {}",
-            chrono::Utc::now().format("%Y-%m-%d %H:%M:%S")
+            noise::format_utc_with_tz(&now_utc, offset_min)
         ),
     );
     let outcome = delivery::send_once(&state.db, &*state.sender, id, true, &msg);
@@ -616,16 +632,54 @@ pub fn heartbeats_list(state: &AppState) -> Resp {
     (200, json!({"heartbeats": heartbeat::list(&state.db)}), None)
 }
 
+fn parse_req_id_list(val: Option<&Value>, field: &str) -> Result<Option<Vec<i64>>, Resp> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    let Some(arr) = v.as_array() else {
+        return Err(err(400, &format!("{field} must be an array")));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(id) = item.as_i64() else {
+            return Err(err(400, &format!("{field} must contain integer ids")));
+        };
+        out.push(id);
+    }
+    Ok(Some(out))
+}
+
+fn parse_template_id_opt(v: &Value) -> Option<i64> {
+    match v {
+        Value::Null => None,
+        Value::Number(n) => Some(n.as_i64().unwrap_or(0)),
+        _ => Some(0),
+    }
+}
+
 pub fn heartbeats_create(state: &AppState, ctx: &ReqCtx) -> Resp {
     let grace_secs = match ctx.body.get("grace_secs") {
         None => 60,
         Some(v) => v.as_i64().unwrap_or(-1),
     };
+    let channel_ids = match parse_req_id_list(ctx.body.get("channel_ids"), "channel_ids") {
+        Ok(Some(v)) => v,
+        Ok(None) => return err(400, "channel_ids required"),
+        Err(resp) => return resp,
+    };
+    let fallback_channel_ids =
+        match parse_req_id_list(ctx.body.get("fallback_channel_ids"), "fallback_channel_ids") {
+            Ok(Some(v)) => v,
+            Ok(None) => vec![],
+            Err(resp) => return resp,
+        };
+    let template_id = ctx.body.get("template_id").and_then(parse_template_id_opt);
     let input = HeartbeatCreate {
         name: ctx.body["name"].as_str().unwrap_or_default(),
         enabled: ctx.body["enabled"].as_bool().unwrap_or(true),
-        task_id: ctx.body["task_id"].as_i64().unwrap_or(0),
-        template_id: ctx.body["template_id"].as_i64().unwrap_or(0),
+        channel_ids,
+        fallback_channel_ids,
+        template_id,
         interval_secs: ctx.body["interval_secs"].as_i64().unwrap_or(0),
         grace_secs,
     };
@@ -645,11 +699,22 @@ pub fn heartbeats_create(state: &AppState, ctx: &ReqCtx) -> Resp {
 }
 
 pub fn heartbeats_update(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
+    let channel_ids = match parse_req_id_list(ctx.body.get("channel_ids"), "channel_ids") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let fallback_channel_ids =
+        match parse_req_id_list(ctx.body.get("fallback_channel_ids"), "fallback_channel_ids") {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    let template_id = ctx.body.get("template_id").map(parse_template_id_opt);
     let patch = HeartbeatUpdate {
         name: ctx.body.get("name").map(|v| v.as_str().unwrap_or("")),
         enabled: ctx.body["enabled"].as_bool(),
-        task_id: ctx.body["task_id"].as_i64(),
-        template_id: ctx.body["template_id"].as_i64(),
+        channel_ids,
+        fallback_channel_ids,
+        template_id,
         interval_secs: ctx.body.get("interval_secs").map(|v| v.as_i64().unwrap_or(0)),
         grace_secs: ctx.body.get("grace_secs").map(|v| v.as_i64().unwrap_or(-1)),
     };
@@ -657,6 +722,59 @@ pub fn heartbeats_update(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
         Ok(()) => (200, json!({"ok": true}), None),
         Err(e) => e.into_resp(),
     }
+}
+
+/// 失联告警单次实况测试通知：锁外单次实发（主全败按序单次测备用），绕过维护、不改状态且不写 push_logs
+pub fn heartbeats_test(state: &AppState, id: i64, ctx: &ReqCtx) -> Resp {
+    let kind_raw = match ctx.body.get("kind") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_str() {
+            Some(s) => Some(s),
+            None => return err(400, "kind must be 'down' or 'recovered'"),
+        },
+    };
+    let kind = match heartbeat::HeartbeatAlertKind::from_input(kind_raw) {
+        Ok(k) => k,
+        Err(e) => return err(400, e),
+    };
+    let Some(snap) = heartbeat::load_snapshot(&state.db, id) else {
+        return err(404, "heartbeat not found");
+    };
+    let (overdue_sim, downtime_sim) = match kind {
+        heartbeat::HeartbeatAlertKind::Down => (Some(snap.overdue_secs.unwrap_or(60).max(1)), None),
+        heartbeat::HeartbeatAlertKind::Recovered => (None, Some(120)),
+    };
+    let msg = match heartbeat::build_heartbeat_message(
+        &state.db,
+        &snap,
+        kind,
+        chrono::Utc::now(),
+        overdue_sim,
+        downtime_sim,
+    ) {
+        Ok(m) => m,
+        Err(e) => return err(400, &e),
+    };
+    let mut results = Vec::new();
+    let mut any_primary_ok = false;
+    for cid in snap.channel_ids {
+        let outcome = delivery::send_once(&state.db, &*state.sender, cid, false, &msg);
+        if outcome.ok {
+            any_primary_ok = true;
+        }
+        results.push(outcome.to_test_result_json(&snap.name, &msg.title, false));
+    }
+    if !any_primary_ok && !snap.fallback_channel_ids.is_empty() {
+        for fb_cid in snap.fallback_channel_ids {
+            let outcome = delivery::send_once(&state.db, &*state.sender, fb_cid, false, &msg);
+            let ok = outcome.ok;
+            results.push(outcome.to_test_result_json(&snap.name, &msg.title, true));
+            if ok {
+                break;
+            }
+        }
+    }
+    (200, json!({"results": results, "title": msg.title}), None)
 }
 
 pub fn heartbeats_delete(state: &AppState, id: i64) -> Resp {
@@ -724,8 +842,8 @@ pub fn messages_replay(state: &Arc<AppState>, id: i64) -> Resp {
     let new_log_id = push_log::insert_standalone_log(
         &state.db,
         LogEntry {
-            task_id: src.task_id.unwrap_or(0),
-            template_id: src.template_id.unwrap_or(0),
+            task_id: src.task_id,
+            template_id: src.template_id,
             channel_id,
             title: &src.title,
             body: &src.content,
@@ -762,6 +880,7 @@ const SETTING_DEFAULTS: &[(&str, &str)] = &[
     ("theme_color", "#10b981"),
     ("ui_theme", crate::db::DEFAULT_UI_THEME),
     ("log_retention_days", push_log::DEFAULT_RETENTION_DAYS_STR),
+    ("display_tz_offset_min", noise::DEFAULT_DISPLAY_TZ_OFFSET_MIN_STR),
     ("maintenance_mode", "off"),
     ("maintenance_until", ""),
 ];
@@ -808,6 +927,9 @@ fn apply_settings_in_tx(
         }
         let val = match k.as_str() {
             "log_retention_days" => validate_retention_days(v).map_err(DomainError::BadRequest)?,
+            "display_tz_offset_min" => {
+                noise::validate_display_tz_offset(v).map_err(DomainError::BadRequest)?
+            }
             "ui_theme" => validate_ui_theme(v).map_err(DomainError::BadRequest)?,
             "maintenance_mode" => MaintenanceMode::from_input(v)
                 .map(|m| m.as_str().to_string())
@@ -1059,7 +1181,7 @@ pub fn settings_export(state: &AppState, ctx: &ReqCtx) -> Resp {
                 .unwrap_or_default()
         };
 
-        let mut task_names: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+        let mut _task_names: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
         let raw_tasks: Vec<(i64, String, bool, String, String)> = conn
             .prepare("SELECT id, name, enabled, retry_json, policy_json FROM tasks ORDER BY id")
             .unwrap()
@@ -1084,7 +1206,7 @@ pub fn settings_export(state: &AppState, ctx: &ReqCtx) -> Resp {
             )
             .unwrap();
         for (tid, name, enabled, retry_raw, policy_raw) in raw_tasks {
-            task_names.insert(tid, name.clone());
+            _task_names.insert(tid, name.clone());
             let bindings: Vec<Value> = bstmt
                 .query_map(params![tid], |r| {
                     Ok((
@@ -1115,7 +1237,8 @@ pub fn settings_export(state: &AppState, ctx: &ReqCtx) -> Resp {
 
         let heartbeats_out: Vec<Value> = conn
             .prepare(
-                "SELECT name, enabled, task_id, template_id, interval_secs, grace_secs
+                "SELECT name, enabled, channel_ids_json, fallback_channel_ids_json,
+                        template_id, interval_secs, grace_secs
                  FROM heartbeats ORDER BY id",
             )
             .unwrap()
@@ -1123,24 +1246,29 @@ pub fn settings_export(state: &AppState, ctx: &ReqCtx) -> Resp {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)? != 0,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
                     r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
                 ))
             })
             .unwrap()
             .flatten()
-            .filter_map(|(name, enabled, task_id, tpl_id, interval_secs, grace_secs)| {
-                Some(json!({
-                    "name": name,
-                    "enabled": enabled,
-                    "task_name": task_names.get(&task_id)?,
-                    "template_name": tpl_names.get(&tpl_id)?,
-                    "interval_secs": interval_secs,
-                    "grace_secs": grace_secs,
-                }))
-            })
+            .map(
+                |(name, enabled, cids_raw, fbs_raw, tpl_id, interval_secs, grace_secs)| {
+                    let tpl_name = tpl_id.and_then(|id| tpl_names.get(&id).cloned());
+                    json!({
+                        "name": name,
+                        "enabled": enabled,
+                        "channel_names": map_cids(&cids_raw),
+                        "fallback_channel_names": map_cids(&fbs_raw),
+                        "template_name": tpl_name,
+                        "interval_secs": interval_secs,
+                        "grace_secs": grace_secs,
+                    })
+                },
+            )
             .collect();
 
         json!({
@@ -1353,17 +1481,107 @@ pub fn settings_import(state: &AppState, ctx: &ReqCtx) -> Resp {
                     skip_heartbeats += 1;
                     continue;
                 }
-                let tname = item["task_name"].as_str().unwrap_or("").trim();
-                let Some(&task_id) = task_map.get(tname) else {
-                    return Err(err(400, &format!("heartbeat '{name}': unknown task '{tname}'")));
-                };
-                let tpl_name = item["template_name"].as_str().unwrap_or("").trim();
-                let Some(&tpl_id) = tpl_map.get(tpl_name) else {
-                    return Err(err(
-                        400,
-                        &format!("heartbeat '{name}': unknown template '{tpl_name}'"),
-                    ));
-                };
+                let (channel_ids, fallback_channel_ids, template_id) =
+                    if item.get("channel_names").is_some() {
+                        let resolve_hb_cnames = |key: &str| -> Result<Vec<i64>, Resp> {
+                            let Some(cnames) = item.get(key) else {
+                                return Ok(vec![]);
+                            };
+                            let Some(carr) = cnames.as_array() else {
+                                return Err(err(
+                                    400,
+                                    &format!("heartbeat '{name}': {key} must be an array"),
+                                ));
+                            };
+                            let mut out = Vec::with_capacity(carr.len());
+                            for cv in carr {
+                                let cname = cv.as_str().unwrap_or("").trim();
+                                let Some(&cid) = ch_map.get(cname) else {
+                                    return Err(err(
+                                        400,
+                                        &format!("heartbeat '{name}': unknown channel '{cname}'"),
+                                    ));
+                                };
+                                out.push(cid);
+                            }
+                            Ok(out)
+                        };
+                        let cids = resolve_hb_cnames("channel_names")?;
+                        let fb_cids = resolve_hb_cnames("fallback_channel_names")?;
+                        let tpl_opt = match item.get("template_name") {
+                            None | Some(Value::Null) => None,
+                            Some(v) => {
+                                let tn = v.as_str().unwrap_or("").trim();
+                                if tn.is_empty() {
+                                    None
+                                } else {
+                                    let Some(&tid) = tpl_map.get(tn) else {
+                                        return Err(err(
+                                            400,
+                                            &format!("heartbeat '{name}': unknown template '{tn}'"),
+                                        ));
+                                    };
+                                    Some(tid)
+                                }
+                            }
+                        };
+                        (cids, fb_cids, tpl_opt)
+                    } else if item.get("task_name").is_some() {
+                        // 兼容旧版 {task_name, template_name} 快照导入：提取原绑定渠道并治愈误绑业务模板
+                        let tname = item["task_name"].as_str().unwrap_or("").trim();
+                        let Some(&task_id) = task_map.get(tname) else {
+                            return Err(err(
+                                400,
+                                &format!("heartbeat '{name}': unknown task '{tname}'"),
+                            ));
+                        };
+                        let tpl_name = item["template_name"].as_str().unwrap_or("").trim();
+                        let Some(&tpl_id) = tpl_map.get(tpl_name) else {
+                            return Err(err(
+                                400,
+                                &format!("heartbeat '{name}': unknown template '{tpl_name}'"),
+                            ));
+                        };
+                        let binding_row: Option<(String, String)> = tx
+                            .query_row(
+                                "SELECT channel_ids_json, fallback_channel_ids_json
+                                 FROM task_bindings WHERE task_id = ?1 AND template_id = ?2",
+                                params![task_id, tpl_id],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .ok()
+                            .or_else(|| {
+                                tx.query_row(
+                                    "SELECT channel_ids_json, fallback_channel_ids_json
+                                     FROM task_bindings WHERE task_id = ?1 ORDER BY id LIMIT 1",
+                                    params![task_id],
+                                    |r| Ok((r.get(0)?, r.get(1)?)),
+                                )
+                                .ok()
+                            });
+                        let (cids, fb_cids) = binding_row
+                            .map(|(c, f)| {
+                                (
+                                    heartbeat::parse_id_list_json(&c),
+                                    heartbeat::parse_id_list_json(&f),
+                                )
+                            })
+                            .unwrap_or_default();
+                        let is_hb_tpl: i64 = tx
+                            .query_row(
+                                "SELECT COUNT(*) FROM templates
+                                 WHERE id = ?1 AND (title_tpl LIKE '%heartbeat%' OR body_tpl LIKE '%heartbeat%')",
+                                params![tpl_id],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0);
+                        (cids, fb_cids, if is_hb_tpl > 0 { Some(tpl_id) } else { None })
+                    } else {
+                        return Err(err(
+                            400,
+                            &format!("heartbeat '{name}': channel_names required"),
+                        ));
+                    };
                 let grace_secs = match item.get("grace_secs") {
                     None => 60,
                     Some(v) => v.as_i64().unwrap_or(-1),
@@ -1373,8 +1591,9 @@ pub fn settings_import(state: &AppState, ctx: &ReqCtx) -> Resp {
                     HeartbeatCreate {
                         name: raw_name,
                         enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                        task_id,
-                        template_id: tpl_id,
+                        channel_ids,
+                        fallback_channel_ids,
+                        template_id,
                         interval_secs: item["interval_secs"].as_i64().unwrap_or(0),
                         grace_secs,
                     },
@@ -1608,10 +1827,10 @@ mod tests {
         let orig_id = push_log::insert_standalone_log(
             &state.db,
             LogEntry {
-                task_id: 1,
-                template_id: 1,
+                task_id: Some(1),
+                template_id: Some(1),
                 channel_id: cid,
-                title: "orig-t".into(),
+                title: "orig-t",
                 body: &"x".repeat(100),
                 ok: false,
                 via_proxy: false,
@@ -1710,8 +1929,8 @@ mod tests {
         push_log::insert_standalone_log(
             &state.db,
             LogEntry {
-                task_id: 1,
-                template_id: tpl_id,
+                task_id: Some(1),
+                template_id: Some(tpl_id),
                 channel_id: c1,
                 title: "x",
                 body: "b",
@@ -1726,8 +1945,8 @@ mod tests {
         push_log::insert_standalone_log(
             &state.db,
             LogEntry {
-                task_id: 1,
-                template_id: tpl_id,
+                task_id: Some(1),
+                template_id: Some(tpl_id),
                 channel_id: c1,
                 title: "y",
                 body: "b",
@@ -1814,17 +2033,35 @@ mod tests {
         assert_eq!(channels_delete(&state, 1).0, 409);
         assert_eq!(channels_delete(&state, 2).0, 409);
 
-        // 模板被心跳引用（即使无任务绑定）也应返回 409
+        // 模板与独立渠道（主/备）被心跳引用时也应返回 409
         assert_eq!(templates_create(&state, &mk_ctx(json!({"name": "t_hb"}))).0, 200);
+        assert_eq!(
+            channels_create(
+                &state,
+                &mk_ctx(json!({"type": "webhook", "name": "hb_pri", "config": {"url": "http://127.0.0.1/hp"}}))
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            channels_create(
+                &state,
+                &mk_ctx(json!({"type": "webhook", "name": "hb_fb", "config": {"url": "http://127.0.0.1/hf"}}))
+            )
+            .0,
+            200
+        );
         state.db.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO heartbeats (user_id, name, token_hash, token_prefix, task_id, template_id, interval_secs, grace_secs)
-                 VALUES (1, 'hb1', 'hh', 'hp', 1, 2, 60, 10)",
+                "INSERT INTO heartbeats (user_id, name, token_hash, token_prefix, channel_ids_json, fallback_channel_ids_json, template_id, interval_secs, grace_secs)
+                 VALUES (1, 'hb1', 'hh', 'hp', '[3]', '[4]', 2, 60, 10)",
                 [],
             )
             .unwrap();
         });
         assert_eq!(templates_delete(&state, 2).0, 409);
+        assert_eq!(channels_delete(&state, 3).0, 409);
+        assert_eq!(channels_delete(&state, 4).0, 409);
     }
 
     #[test]
@@ -1880,8 +2117,8 @@ mod tests {
         .unwrap();
         crate::queue::enqueue_maintenance_deferred(
             &state.db,
-            1,
-            1,
+            Some(1),
+            Some(1),
             1,
             &OutMessage::text("m", "b"),
             "2030-01-01 01:02:03",
@@ -1981,8 +2218,8 @@ mod tests {
         .unwrap();
         src.db.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO heartbeats (user_id, name, token_hash, token_prefix, task_id, template_id, interval_secs, grace_secs)
-                 VALUES (1, 'hb1', 'hash1', 'p1', 1, 1, 60, 15)",
+                "INSERT INTO heartbeats (user_id, name, token_hash, token_prefix, channel_ids_json, fallback_channel_ids_json, template_id, interval_secs, grace_secs)
+                 VALUES (1, 'hb1', 'hash1', 'p1', '[1]', '[]', NULL, 60, 15)",
                 [],
             )
             .unwrap();
@@ -1997,6 +2234,9 @@ mod tests {
         assert!(!masked_str.contains("token=real"));
         assert!(!masked_str.contains("hash1"));
         assert_eq!(masked_exp["channels"][0]["config"]["headers"]["X-Env"], "prod");
+        assert_eq!(masked_exp["heartbeats"][0]["channel_names"], json!(["hook1"]));
+        assert!(masked_exp["heartbeats"][0]["template_name"].is_null());
+        assert_eq!(masked_exp["settings"]["display_tz_offset_min"], "480");
 
         // 显式 include_secrets=1 导出明文
         let mut qctx = mk_ctx(Value::Null);
@@ -2014,6 +2254,29 @@ mod tests {
         assert_eq!(ires["imported"]["heartbeats"], 1);
         assert!(ires["tokens"]["tasks"]["task1"].as_str().unwrap().len() >= 16);
         assert!(ires["tokens"]["heartbeats"]["hb1"].as_str().unwrap().len() >= 16);
+
+        // 兼容导入旧版 {task_name, template_name} 快照并治愈误绑业务模板
+        let (lc, lres, _) = settings_import(
+            &dst,
+            &mk_ctx(json!({
+                "heartbeats": [{
+                    "name": "legacy-hb",
+                    "enabled": true,
+                    "task_name": "task1",
+                    "template_name": "tpl1",
+                    "interval_secs": 90,
+                    "grace_secs": 15
+                }]
+            })),
+        );
+        assert_eq!(lc, 200);
+        assert_eq!(lres["imported"]["heartbeats"], 1);
+        let legacy_hb = heartbeat::list(&dst.db)
+            .into_iter()
+            .find(|h| h["name"] == "legacy-hb")
+            .unwrap();
+        assert_eq!(legacy_hb["channel_ids"], json!([1]));
+        assert!(legacy_hb["template_id"].is_null());
 
         // 再次 skip 导入：全部跳过不报错
         let (ic2, ires2, _) = settings_import(&dst, &mk_ctx(plain_exp));
@@ -2140,5 +2403,91 @@ mod tests {
             200
         );
         assert_eq!(settings_get(&state).1["maintenance_active"], true);
+    }
+
+    #[test]
+    fn display_tz_offset_min_validation_and_public_site_exclusion() {
+        let (_tmp, state) = test_state(Arc::new(FakeChannelSender::with_script(vec![])));
+        assert_eq!(settings_get(&state).1["settings"]["display_tz_offset_min"], "480");
+        assert!(site_public_get(&state).1.get("display_tz_offset_min").is_none());
+
+        assert_eq!(
+            settings_put(
+                &state,
+                &mk_ctx(json!({"site_title": "ShouldNotStick", "display_tz_offset_min": "999"}))
+            )
+            .0,
+            400
+        );
+        let (_, got, _) = settings_get(&state);
+        assert_eq!(got["settings"]["site_title"], "蜂鸟 Hummingbird");
+        assert_eq!(got["settings"]["display_tz_offset_min"], "480");
+
+        assert_eq!(
+            settings_put(&state, &mk_ctx(json!({"display_tz_offset_min": 0}))).0,
+            200
+        );
+        assert_eq!(settings_get(&state).1["settings"]["display_tz_offset_min"], "0");
+    }
+
+    #[test]
+    fn heartbeats_test_bypasses_maintenance_skips_logs_and_falls_back_once() {
+        let sender = Arc::new(FakeChannelSender::with_script(vec![
+            FakeChannelSender::fail("pri fail"),
+            FakeChannelSender::ok(),
+            FakeChannelSender::ok(),
+        ]));
+        let (_tmp, state) = test_state(sender.clone());
+        let c1 = channels_create(
+            &state,
+            &mk_ctx(json!({"type": "webhook", "name": "hp1", "config": {"url": "http://127.0.0.1/hp1"}})),
+        )
+        .1["id"]
+            .as_i64()
+            .unwrap();
+        let c2 = channels_create(
+            &state,
+            &mk_ctx(json!({"type": "webhook", "name": "hf1", "config": {"url": "http://127.0.0.1/hf1"}})),
+        )
+        .1["id"]
+            .as_i64()
+            .unwrap();
+        let hb_id = heartbeats_create(
+            &state,
+            &mk_ctx(json!({
+                "name": "nightly",
+                "channel_ids": [c1],
+                "fallback_channel_ids": [c2],
+                "interval_secs": 60,
+                "grace_secs": 10
+            })),
+        )
+        .1["id"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(settings_put(&state, &mk_ctx(json!({"maintenance_mode": "drop"}))).0, 200);
+        assert_eq!(
+            heartbeats_test(&state, hb_id, &mk_ctx(json!({"kind": "invalid"}))).0,
+            400
+        );
+        assert_eq!(heartbeats_test(&state, 999, &mk_ctx(json!({}))).0, 404);
+
+        let (code, body, _) = heartbeats_test(&state, hb_id, &mk_ctx(json!({})));
+        assert_eq!(code, 200);
+        assert_eq!(body["title"], "🔴【失联告警】nightly 超时未上报");
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["fallback"], false);
+        assert_eq!(results[0]["status"], "failed");
+        assert_eq!(results[1]["fallback"], true);
+        assert_eq!(results[1]["status"], "ok");
+        assert_eq!(sender.calls(), 2);
+
+        // 状态与 push_logs 均不被测试污染
+        assert_eq!(heartbeat::list(&state.db)[0]["status"], "pending");
+        let log_cnt: i64 = state
+            .db
+            .with_conn(|c| c.query_row("SELECT COUNT(*) FROM push_logs", [], |r| r.get(0)).unwrap());
+        assert_eq!(log_cnt, 0);
     }
 }

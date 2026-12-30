@@ -420,6 +420,7 @@ fn admin_dispatch(
         match (m, action) {
             ("PUT", "") => api_admin::heartbeats_update(state, id, ctx),
             ("DELETE", "") => api_admin::heartbeats_delete(state, id),
+            ("POST", "test") => api_admin::heartbeats_test(state, id, ctx),
             ("POST", "token/regenerate") => api_admin::heartbeats_regenerate(state, id),
             _ => err(400, "bad path"),
         }

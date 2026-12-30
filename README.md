@@ -16,7 +16,7 @@
 
 ---
 
-蜂鸟是一个自托管的消息推送网关：一个 **4.4 MB**（Windows x64 `v0.4.1` 实测，含四套主题前端与本地字体；macOS arm64 基线 3.0 MB）的单文件二进制，常驻内存基线约 **7–10 MB**（目标 `< 16 MB`），在树莓派 3B+（1 GB 内存）这样的小设备上稳跑。脚本、定时任务、监控系统只管调一个 HTTP 接口，模板渲染（`minijinja`）、告警降噪、全局维护模式、失联告警（Heartbeat）、13 渠道分发（含 Markdown / SMTP HTML / Webhook HMAC 签名与自定义头 / 限频 / 主备降级）、代理、队列与日志检索都交给它。
+蜂鸟是一个自托管的消息推送网关：一个 **4.4 MB**（Windows x64 `v0.5.0` 实测，含四套主题前端与本地字体；macOS arm64 基线 3.0 MB）的单文件二进制，常驻内存基线约 **7–10 MB**（目标 `< 16 MB`），在树莓派 3B+（1 GB 内存）这样的小设备上稳跑。脚本、定时任务、监控系统只管调一个 HTTP 接口，模板渲染（`minijinja`）、告警降噪、全局维护模式、失联告警（Heartbeat）、13 渠道分发（含 Markdown / SMTP HTML / Webhook HMAC 签名与自定义头 / 限频 / 主备降级）、代理、队列与日志检索都交给它。
 
 ## 📸 界面预览（内置四套可切换主题）
 
@@ -51,7 +51,7 @@ Web 管理台内置 **4 套布局与交互范式迥异的主题**，可在「设
 | 指标 | 目标 | 实测 |
 |---|---|---|
 | 常态空闲 RSS | < 16 MB | **7.5 MB**（macOS arm64 基线）/ **7 MB**（Windows x64 `v0.4.1` 空闲无流量）/ **8.2–10.4 MB**（Windows x64 `v0.4.0` 控制台巡检） |
-| 二进制体积（含内嵌前端） | < 20 MB（实务目标 ~7 MB） | **4.39 MB**（4,598,784 bytes，Windows x64 `v0.4.1` release） |
+| 二进制体积（含内嵌前端） | < 20 MB（实务目标 ~7 MB） | **4.42 MB**（4,637,184 bytes，Windows x64 `v0.5.0` release） |
 | 单元测试 | — | **99/99** 通过（0 警告） |
 | 跨平台 HTTP 集成测试 | — | **`tests/http_e2e.rs` 2/2** 通过（含并发 `503` 护栏） |
 
@@ -121,8 +121,8 @@ curl -X POST "http://<host>:8080/push/<任务token>?template=告警&dedup_key=di
 
 ## 💓 失联告警、可观测与热备份
 
-- **失联告警（Heartbeat）**：独立 SHA-256 令牌上报端点 `GET/POST /hb/<token>`，绑定既有任务与模板；超时仅发送一次 `status="down"`，再次上报触发 `status="recovered"`。
-- **全局维护模式与草稿预览**：支持 `maintenance_mode`（`off`/`drop`/`defer`）与可选 `maintenance_until`（关闭即刻唤醒延后队列）；模板页支持 3 套告警预设与免保存 `POST /api/templates/preview`。
+- **失联告警（Heartbeat）**：独立 SHA-256 令牌上报端点 `GET/POST /hb/<token>`，与业务任务彻底解耦、**直选主/备渠道**，默认发送系统内置 Markdown 失联/恢复卡片（纯文本渠道自动降级，亦可按需选用自定义模板并注入 12 个上下文变量）。超时仅发一次 `down`，再次上报触发 `recovered`；停用重开或重置令牌自动重置起算窗口（防误报并保留 `last_ping_at`）；支持 `POST /api/heartbeats/:id/test` 一键单次测试通知。
+- **全局显示时区与维护模式**：支持 `display_tz_offset_min`（默认 `480` 即 `UTC+8`）统一格式化内置通知卡片、渠道测试消息与管理台时间列（库内仍存纯 UTC）；支持 `maintenance_mode`（`off`/`drop`/`defer`）与可选 `maintenance_until`（关闭即刻唤醒延后队列）；模板页支持 3 套告警预设与免保存 `POST /api/templates/preview`。
 - **日志详情、检索与一键重发**：`push_logs` 保存完整正文 `content_full`（旧记录回退 `content_brief`），支持 `GET /api/messages?task=&channel=&status=&q=&page=`、`GET /api/messages/:id` 与 `POST /api/messages/:id/replay`。
 - **Prometheus 指标与配置迁移**：`GET /metrics` 输出 OpenMetrics 文本（不含消息正文与密钥）；`GET /api/settings/export`（默认脱敏，`?include_secrets=1` 可选）与单事务原子 `POST /api/settings/import` 支持跨机迁移。
 - **流式在线热备份**：管理台设置页或 `GET /api/settings/backup` 通过 `VACUUM INTO` 文件句柄流式导出一致性 SQLite 快照（携带 `Content-Length`，自动清理临时文件）。

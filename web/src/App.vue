@@ -30,6 +30,7 @@ const settings = reactive({
   theme_color: cached.themeColor,
   ui_theme: cached.themeId,
   log_retention_days: '90',
+  display_tz_offset_min: '480',
   maintenance_mode: 'off',
   maintenance_until: '',
 })
@@ -154,11 +155,30 @@ const loadOverview = () => api('GET', '/api/overview').then((r) => { overview.va
 const loadChannels = () => api('GET', '/api/channels').then((r) => { channels.value = r.channels || [] })
 const loadTemplates = () => api('GET', '/api/templates').then((r) => { templates.value = r.templates || [] })
 const loadTasks = () => api('GET', '/api/tasks').then((r) => { tasks.value = r.tasks || [] })
-const loadHeartbeats = () => api('GET', '/api/heartbeats').then((r) => { heartbeats.value = r.heartbeats || [] })
+const loadHeartbeats = () =>
+  api('GET', '/api/heartbeats').then((r) => {
+    const list = r.heartbeats || []
+    heartbeats.value = list
+    if (overview.value && typeof overview.value === 'object') {
+      const enabledList = list.filter((h) => h.enabled)
+      overview.value = {
+        ...overview.value,
+        heartbeats_total: enabledList.length,
+        heartbeats_down: enabledList.filter((h) => h.status === 'down').length,
+      }
+    }
+  })
 const loadQueue = () =>
   api('GET', '/api/queue').then((r) => {
-    queue.value = r.items || []
+    const items = r.items || []
+    queue.value = items
     queuePaused.value = Boolean(r.paused)
+    if (overview.value && typeof overview.value === 'object') {
+      overview.value = {
+        ...overview.value,
+        pending_retries: items.length,
+      }
+    }
   })
 const loadLogs = () => {
   const q = new URLSearchParams()
@@ -191,6 +211,7 @@ const loadAll = async () => {
     loadOverview(), loadChannels(), loadTemplates(), loadTasks(),
     loadHeartbeats(), loadQueue(), loadLogs(), loadSettings(),
   ])
+  lastPollAt = Date.now()
 }
 
 const switchTab = async (t) => {
@@ -245,8 +266,51 @@ const doLogout = async () => {
   }
 }
 
+/* 可见性感知的分级静默轮询：后台零请求，前台 5s 刷新当前动态页、15s 刷新心跳角标与运行时遥测 */
+const POLL_INTERVAL_MS = 5000
+let pollTimer = null
+let pollTick = 0
+let pollInFlight = false
+let lastPollAt = 0
+
+const runSilentPoll = async (forceSlow = false) => {
+  if (!me.value || showForceChange.value) return
+  if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+  if (pollInFlight) return
+  pollInFlight = true
+  lastPollAt = Date.now()
+  pollTick += 1
+  const includeSlow = forceSlow || pollTick % 3 === 0
+  try {
+    const jobs = []
+    if (tab.value === 'heartbeats') {
+      jobs.push(loadHeartbeats())
+      if (includeSlow) jobs.push(loadOverview())
+    } else if (tab.value === 'overview') {
+      jobs.push(loadOverview())
+      if (includeSlow) jobs.push(loadHeartbeats())
+    } else if (tab.value === 'queue') {
+      jobs.push(loadQueue())
+      if (includeSlow) jobs.push(loadHeartbeats(), loadOverview())
+    } else if (includeSlow) {
+      jobs.push(loadHeartbeats(), loadOverview())
+    }
+    if (jobs.length) await Promise.allSettled(jobs)
+  } finally {
+    pollInFlight = false
+  }
+}
+
+const onVisibilityChange = () => {
+  if (document.visibilityState === 'visible' && Date.now() - lastPollAt >= 2000) {
+    runSilentPoll(true)
+  }
+}
+
 onMounted(async () => {
   window.addEventListener('keydown', onGlobalKeydown)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  pollTimer = setInterval(() => { runSilentPoll(false) }, POLL_INTERVAL_MS)
   const sitePromise = loadSite()
   const mePromise = api('GET', '/api/auth/me')
     .then(async (r) => {
@@ -262,6 +326,8 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  clearInterval(pollTimer)
   clearTimeout(toastTimer)
 })
 </script>

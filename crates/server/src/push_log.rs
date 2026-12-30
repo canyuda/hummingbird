@@ -10,10 +10,10 @@ use serde_json::{json, Value};
 pub const DEFAULT_RETENTION_DAYS: i64 = 90;
 pub const DEFAULT_RETENTION_DAYS_STR: &str = "90";
 
-/// 一条待写入 push_logs 的终态记录
+/// 一条待写入 push_logs 的终态记录（task_id / template_id 为 None 表示独立失联告警内置通知）
 pub struct LogEntry<'a> {
-    pub task_id: i64,
-    pub template_id: i64,
+    pub task_id: Option<i64>,
+    pub template_id: Option<i64>,
     pub channel_id: i64,
     pub title: &'a str,
     pub body: &'a str,
@@ -118,7 +118,8 @@ pub fn load_replay_source(db: &Db, id: i64) -> Option<ReplaySource> {
     db.with_conn(|conn| {
         conn.query_row(
             "SELECT p.task_id, p.template_id, p.channel_id, p.title, p.content_brief, p.content_full,
-                    COALESCE(t.format, 'text'), p.is_fallback
+                    COALESCE(t.format, CASE WHEN p.task_id IS NULL AND p.template_id IS NULL THEN 'markdown' ELSE 'text' END),
+                    p.is_fallback
              FROM push_logs p
              LEFT JOIN templates t ON t.id = p.template_id
              WHERE p.id = ?1",
@@ -581,8 +582,8 @@ mod tests {
 
     fn sample_entry<'a>(channel_id: i64, ok: bool, error: Option<&'a str>, retries: i64) -> LogEntry<'a> {
         LogEntry {
-            task_id: 1,
-            template_id: 1,
+            task_id: Some(1),
+            template_id: Some(1),
             channel_id,
             title: "t",
             body: "b",
@@ -688,10 +689,10 @@ mod tests {
         let id = insert_standalone_log(
             &tmp.db,
             LogEntry {
-                task_id: 1,
-                template_id: 1,
+                task_id: Some(1),
+                template_id: Some(1),
                 channel_id: 1,
-                title: "长正文".into(),
+                title: "长正文",
                 body: &long_body,
                 ok: false,
                 via_proxy: false,
@@ -734,8 +735,8 @@ mod tests {
         insert_standalone_log(
             &tmp.db,
             LogEntry {
-                task_id: 1,
-                template_id: 1,
+                task_id: Some(1),
+                template_id: Some(1),
                 channel_id: 1,
                 title: "CPU_100% alert",
                 body: "node-alpha high load",
@@ -750,8 +751,8 @@ mod tests {
         insert_standalone_log(
             &tmp.db,
             LogEntry {
-                task_id: 1,
-                template_id: 1,
+                task_id: Some(1),
+                template_id: Some(1),
                 channel_id: 1,
                 title: "normal",
                 body: "everything ok",
@@ -771,44 +772,24 @@ mod tests {
         let r_err = list_messages(&tmp.db, "q=504");
         assert_eq!(r_err["total"], 1);
 
-        // overview 仅统计 enabled=1 的心跳（先造 task/template 满足外键约束）
+        // overview 仅统计 enabled=1 的独立失联告警
         tmp.db.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO templates (user_id, name, title_tpl, body_tpl, variables_json)
-                 VALUES (1, 'hb-tpl', 'T', 'B', '[]')",
+                "INSERT INTO heartbeats (user_id, name, enabled, token_hash, token_prefix, channel_ids_json, interval_secs, grace_secs, status)
+                 VALUES (1, 'hb-down', 1, 'h1', 'p1', '[1]', 60, 10, 'down')",
                 [],
             )
             .unwrap();
-            let tpl_id = conn.last_insert_rowid();
             conn.execute(
-                "INSERT INTO tasks (user_id, name, token_hash, token_prefix, retry_json, policy_json)
-                 VALUES (1, 'hb-task', 'th', 'tp', '{}', '{}')",
+                "INSERT INTO heartbeats (user_id, name, enabled, token_hash, token_prefix, channel_ids_json, interval_secs, grace_secs, status)
+                 VALUES (1, 'hb-ok', 1, 'h2', 'p2', '[1]', 60, 10, 'up')",
                 [],
             )
             .unwrap();
-            let task_id = conn.last_insert_rowid();
             conn.execute(
-                "INSERT INTO task_bindings (task_id, template_id, channel_ids_json, fallback_channel_ids_json)
-                 VALUES (?1, ?2, '[]', '[]')",
-                params![task_id, tpl_id],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO heartbeats (user_id, name, enabled, token_hash, token_prefix, task_id, template_id, interval_secs, grace_secs, status)
-                 VALUES (1, 'hb-down', 1, 'h1', 'p1', ?1, ?2, 60, 10, 'down')",
-                params![task_id, tpl_id],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO heartbeats (user_id, name, enabled, token_hash, token_prefix, task_id, template_id, interval_secs, grace_secs, status)
-                 VALUES (1, 'hb-ok', 1, 'h2', 'p2', ?1, ?2, 60, 10, 'ok')",
-                params![task_id, tpl_id],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO heartbeats (user_id, name, enabled, token_hash, token_prefix, task_id, template_id, interval_secs, grace_secs, status)
-                 VALUES (1, 'hb-off', 0, 'h3', 'p3', ?1, ?2, 60, 10, 'down')",
-                params![task_id, tpl_id],
+                "INSERT INTO heartbeats (user_id, name, enabled, token_hash, token_prefix, channel_ids_json, interval_secs, grace_secs, status)
+                 VALUES (1, 'hb-off', 0, 'h3', 'p3', '[1]', 60, 10, 'down')",
+                [],
             )
             .unwrap();
         });
@@ -830,8 +811,8 @@ mod tests {
         insert_standalone_log(
             &tmp.db,
             LogEntry {
-                task_id: 7,
-                template_id: 1,
+                task_id: Some(7),
+                template_id: Some(1),
                 channel_id: 10,
                 title: "pri-ok",
                 body: "b",
@@ -846,8 +827,8 @@ mod tests {
         let fb_id = insert_standalone_log(
             &tmp.db,
             LogEntry {
-                task_id: 7,
-                template_id: 1,
+                task_id: Some(7),
+                template_id: Some(1),
                 channel_id: 11,
                 title: "fb-fail",
                 body: "b",

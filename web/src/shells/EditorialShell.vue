@@ -16,6 +16,9 @@ import {
   runtimeChipText,
   fmtDuration,
   buildContractSummary,
+  formatUtcByOffset,
+  formatHeartbeatRoute,
+  tzLabel,
 } from '../shared/constants'
 import {
   useConsoleActions,
@@ -175,8 +178,8 @@ const runCmd = (item) => {
         <TemplateForm v-else-if="sheet.kind === 'template'" :initial="sheet.payload" :api="api" :notify="notify" @saved="onSaved" @cancel="closeSheet" />
         <TaskForm v-else-if="sheet.kind === 'task'" :initial="sheet.payload" :templates="templates" :channels="channels" :api="api" :notify="notify" @saved="onSaved" @cancel="closeSheet" @token-issued="emit('token-issued', $event)" />
         <TaskTestPanel v-else-if="sheet.kind === 'task-test'" :task="sheet.payload" :api="api" :notify="notify" @close="closeSheet" />
-        <HeartbeatForm v-else-if="sheet.kind === 'heartbeat'" :initial="sheet.payload" :tasks="tasks" :api="api" :notify="notify" @saved="onSaved" @cancel="closeSheet" @token-issued="emit('token-issued', $event)" />
-        <LogDetailPanel v-else-if="sheet.kind === 'log-detail'" :detail="sheet.payload" :api="api" :notify="notify" @replayed="onSaved" @close="closeSheet" />
+        <HeartbeatForm v-else-if="sheet.kind === 'heartbeat'" :initial="sheet.payload" :channels="channels" :templates="templates" :api="api" :notify="notify" @saved="onSaved" @cancel="closeSheet" @token-issued="emit('token-issued', $event)" />
+        <LogDetailPanel v-else-if="sheet.kind === 'log-detail'" :detail="sheet.payload" :tz-offset-min="settings.display_tz_offset_min" :api="api" :notify="notify" @replayed="onSaved" @close="closeSheet" />
       </section>
 
       <!-- 主视图 -->
@@ -284,7 +287,7 @@ const runCmd = (item) => {
 
         <div v-else-if="tab === 'heartbeats'" class="ed-sheet hb-table-wrap">
           <table class="hb-table">
-            <thead><tr><th>名称</th><th>状态</th><th>任务 / 模板</th><th>周期 / 宽限</th><th>最近上报</th><th style="text-align: right">操作</th></tr></thead>
+            <thead><tr><th>名称</th><th>状态</th><th>渠道 / 通知方式</th><th>周期 / 宽限</th><th>最近上报</th><th style="text-align: right">操作</th></tr></thead>
             <tbody>
               <tr v-for="h in heartbeats" :key="h.id">
                 <td style="font-weight: 600">{{ h.name }}</td>
@@ -292,10 +295,11 @@ const runCmd = (item) => {
                   <span class="hb-tag" :class="h.status === 'up' ? 'ok' : h.status === 'down' ? 'err' : 'gray'">{{ h.status }}</span>
                   <span v-if="h.status === 'down' && h.overdue_secs != null" class="hb-err hb-tabular" style="margin-left: 5px; font-size: 12px">超时 {{ fmtDuration(h.overdue_secs) }}</span>
                 </td>
-                <td class="hb-muted">{{ h.task_name }} / {{ h.template_name }}</td>
+                <td class="hb-muted">{{ formatHeartbeatRoute(h, channels) }} · {{ h.template_name || '内置通知' }}</td>
                 <td class="hb-muted hb-tabular">{{ h.interval_secs }}s + {{ h.grace_secs }}s</td>
-                <td class="hb-muted hb-tabular">{{ h.last_ping_at || '从未上报' }}</td>
+                <td class="hb-muted hb-tabular">{{ h.last_ping_at ? formatUtcByOffset(h.last_ping_at, settings.display_tz_offset_min) : '从未上报' }}</td>
                 <td style="text-align: right; white-space: nowrap">
+                  <button class="hb-btn sm ghost" @click="act.testHeartbeat(h)">测试</button>
                   <button class="hb-btn sm ghost" @click="act.regenHeartbeatToken(h)">重置令牌</button>
                   <button class="hb-btn sm ghost" @click="openSheet('heartbeat', `编辑心跳 · ${h.name}`, h)">编辑</button>
                   <button class="hb-btn sm danger ghost" @click="act.deleteHeartbeat(h)">删除</button>
@@ -308,14 +312,14 @@ const runCmd = (item) => {
 
         <div v-else-if="tab === 'queue'" class="ed-sheet hb-table-wrap">
           <table class="hb-table">
-            <thead><tr><th>ID</th><th>类型</th><th>标题与正文</th><th>尝试</th><th>下次执行</th><th style="text-align: right">操作</th></tr></thead>
+            <thead><tr><th>ID</th><th>类型</th><th>标题与正文</th><th>尝试</th><th>下次执行 ({{ tzLabel(settings.display_tz_offset_min) }})</th><th style="text-align: right">操作</th></tr></thead>
             <tbody>
               <tr v-for="q in queue" :key="q.id">
                 <td class="hb-tabular">#{{ q.id }}</td>
                 <td><span class="hb-tag" :class="q.kind === 'deferred' ? 'warn' : 'gray'">{{ q.kind }}</span> <span v-if="q.is_fallback" class="hb-tag fb">备</span></td>
-                <td><div style="font-weight: 500">{{ q.title }}</div><div class="hb-muted">{{ q.body }}</div></td>
+                <td><div style="font-weight: 500">{{ q.title }}</div><div class="hb-muted">{{ q.task_name || (q.task_id ? '#' + q.task_id : '失联告警') }} · {{ q.body }}</div></td>
                 <td class="hb-tabular">{{ q.attempts }}/{{ q.max_retries }}</td>
-                <td class="hb-muted hb-tabular">{{ q.next_retry_at }}</td>
+                <td class="hb-muted hb-tabular">{{ formatUtcByOffset(q.next_retry_at, settings.display_tz_offset_min) }}</td>
                 <td style="text-align: right"><button class="hb-btn sm danger ghost" @click="act.cancelQueueItem(q)">取消</button></td>
               </tr>
               <tr v-if="!queue.length"><td colspan="6" class="hb-muted" style="text-align: center; padding: 28px">队列为空</td></tr>
@@ -344,11 +348,11 @@ const runCmd = (item) => {
           </div>
           <div class="ed-sheet hb-table-wrap">
             <table class="hb-table">
-              <thead><tr><th>时间</th><th>任务 / 渠道</th><th>标题</th><th>状态</th><th>耗时</th><th style="text-align: right">操作</th></tr></thead>
+              <thead><tr><th>时间 ({{ tzLabel(settings.display_tz_offset_min) }})</th><th>来源 / 渠道</th><th>标题</th><th>状态</th><th>耗时</th><th style="text-align: right">操作</th></tr></thead>
               <tbody>
                 <tr v-for="l in logs" :key="l.id">
-                  <td class="hb-muted hb-tabular" style="white-space: nowrap">{{ l.created_at }}</td>
-                  <td>{{ l.task }} → {{ l.channel }}</td>
+                  <td class="hb-muted hb-tabular" style="white-space: nowrap">{{ formatUtcByOffset(l.created_at, settings.display_tz_offset_min) }}</td>
+                  <td>{{ l.task || (l.task_id ? '#' + l.task_id : '失联告警') }} → {{ l.channel }}</td>
                   <td>{{ l.title }}</td>
                   <td><span class="hb-tag" :class="l.status === 'ok' ? 'ok' : 'err'">{{ l.status }}</span> <span v-if="l.is_fallback" class="hb-tag fb">备</span></td>
                   <td class="hb-tabular">{{ l.cost_ms }}ms</td>

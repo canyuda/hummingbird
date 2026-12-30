@@ -47,7 +47,7 @@ export const useConsoleActions = (props, emit) => {
   const deleteChannel = (c, onDone) =>
     props.askConfirm(
       '删除渠道',
-      `确定删除渠道「${c.name}」？若仍被任务主/备渠道引用，服务端将返回 409 并提示先解绑。`,
+      `确定删除渠道「${c.name}」？若仍被任务或失联告警的主/备渠道引用，服务端将返回 409 并提示先解绑。`,
       async () => {
         try {
           await props.api('DELETE', `/api/channels/${c.id}`)
@@ -108,7 +108,7 @@ export const useConsoleActions = (props, emit) => {
   const deleteTask = (t, onDone) =>
     props.askConfirm(
       '删除任务',
-      `确定删除任务「${t.name}」？若仍被失联告警引用，服务端将返回 409，请先删除或修改对应心跳。`,
+      `确定删除任务「${t.name}」？其绑定配置将被一并删除，不影响独立失联告警。`,
       async () => {
         try {
           await props.api('DELETE', `/api/tasks/${t.id}`)
@@ -127,6 +127,26 @@ export const useConsoleActions = (props, emit) => {
       refreshAll()
     } catch (e) {
       props.notify('操作失败：' + e.message)
+    }
+  }
+
+  const testHeartbeat = async (h) => {
+    props.notify(`正在发送「${h.name}」模拟失联测试通知…`)
+    try {
+      const r = await props.api('POST', `/api/heartbeats/${h.id}/test`, { kind: 'down' })
+      const list = r.results || []
+      const okItems = list.filter((it) => it.status === 'ok')
+      if (okItems.length) {
+        const desc = okItems
+          .map((it) => `${it.fallback ? '[备]' : '[主]'}${it.channel}(${it.cost_ms ?? 0}ms)`)
+          .join('、')
+        props.notify(`心跳「${h.name}」测试送达：${desc}（不改状态/不写日志）`)
+      } else {
+        const errTxt = list.map((it) => `${it.channel}:${it.error || it.status}`).join('；')
+        props.notify(`心跳测试失败：${errTxt || '无可用渠道'}`)
+      }
+    } catch (e) {
+      props.notify('心跳测试失败：' + e.message)
     }
   }
 
@@ -257,6 +277,7 @@ export const useConsoleActions = (props, emit) => {
     regenTaskToken,
     deleteTask,
     toggleHeartbeat,
+    testHeartbeat,
     regenHeartbeatToken,
     deleteHeartbeat,
     drainQueue,

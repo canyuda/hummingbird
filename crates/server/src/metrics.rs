@@ -155,11 +155,11 @@ mod tests {
         insert_standalone_log(
             &state.db,
             LogEntry {
-                task_id: 1,
-                template_id: 1,
+                task_id: Some(1),
+                template_id: Some(1),
                 channel_id: 1,
-                title: "SENSITIVE_TITLE".into(),
-                body: "SENSITIVE_BODY".into(),
+                title: "SENSITIVE_TITLE",
+                body: "SENSITIVE_BODY",
                 ok: true,
                 via_proxy: false,
                 error: None,

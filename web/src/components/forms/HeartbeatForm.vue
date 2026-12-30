@@ -1,10 +1,11 @@
-<!-- 共享失联告警（Heartbeat）表单 -->
+<!-- 共享失联告警（Heartbeat）表单：独立直选主/备渠道 + 默认内置失联/恢复卡片（自定义模板可选） -->
 <script setup>
-import { reactive, ref, computed, watch } from 'vue'
+import { reactive, ref, watch } from 'vue'
 
 const props = defineProps({
   initial: { type: Object, default: null },
-  tasks: { type: Array, required: true },
+  channels: { type: Array, required: true },
+  templates: { type: Array, required: true },
   api: { type: Function, required: true },
   notify: { type: Function, required: true },
 })
@@ -14,52 +15,68 @@ const saving = ref(false)
 const form = reactive({
   id: null,
   name: '',
-  task_id: '',
+  channel_ids: [],
+  fallback_channel_ids: [],
   template_id: '',
   interval_secs: 300,
   grace_secs: 60,
   enabled: true,
 })
 
-const selectedTask = computed(() => props.tasks.find((t) => t.id === Number(form.task_id)))
-const boundTemplates = computed(() => selectedTask.value?.bindings || [])
-
 const hydrate = (h) => {
   if (!h) {
-    const first = props.tasks[0]
     Object.assign(form, {
       id: null,
       name: '',
-      task_id: first?.id ?? '',
-      template_id: first?.bindings?.[0]?.template_id ?? '',
+      channel_ids: props.channels.length ? [props.channels[0].id] : [],
+      fallback_channel_ids: [],
+      template_id: '',
       interval_secs: 300,
       grace_secs: 60,
       enabled: true,
     })
     return
   }
+  const primary = Array.isArray(h.channel_ids) ? [...new Set(h.channel_ids)] : []
+  const primarySet = new Set(primary)
+  const fallback = Array.isArray(h.fallback_channel_ids)
+    ? [...new Set(h.fallback_channel_ids)].filter((id) => !primarySet.has(id))
+    : []
   Object.assign(form, {
     id: h.id,
     name: h.name || '',
-    task_id: h.task_id,
-    template_id: h.template_id,
+    channel_ids: primary,
+    fallback_channel_ids: fallback,
+    template_id: h.template_id == null ? '' : String(h.template_id),
     interval_secs: Number(h.interval_secs ?? 300),
     grace_secs: Number(h.grace_secs ?? 60),
     enabled: Boolean(h.enabled),
   })
 }
 
-watch(() => props.initial, hydrate, { immediate: true })
+watch(
+  () => props.initial?.id ?? null,
+  () => hydrate(props.initial),
+  { immediate: true },
+)
 
-const onTaskChange = () => {
-  form.template_id = boundTemplates.value[0]?.template_id ?? ''
+const toggleChannel = (targetArr, otherArr, id) => {
+  if (otherArr.includes(id)) return
+  const idx = targetArr.indexOf(id)
+  if (idx >= 0) targetArr.splice(idx, 1)
+  else targetArr.push(id)
 }
 
 const save = async () => {
+  if (!form.channel_ids.length) {
+    props.notify('请至少选择一个主渠道')
+    return
+  }
   const body = {
     name: form.name,
-    task_id: Number(form.task_id),
-    template_id: Number(form.template_id),
+    channel_ids: [...form.channel_ids],
+    fallback_channel_ids: [...form.fallback_channel_ids],
+    template_id: form.template_id === '' ? null : Number(form.template_id),
     interval_secs: Number(form.interval_secs),
     grace_secs: Number(form.grace_secs),
     enabled: form.enabled,
@@ -96,20 +113,6 @@ const save = async () => {
         <input v-model="form.name" class="hb-input" placeholder="如：每晚数据库备份" required />
       </label>
       <label class="hb-field">
-        <span>关联任务</span>
-        <select v-model="form.task_id" class="hb-select" required @change="onTaskChange">
-          <option value="" disabled>选择任务</option>
-          <option v-for="t in tasks" :key="t.id" :value="t.id">{{ t.name }}</option>
-        </select>
-      </label>
-      <label class="hb-field">
-        <span>已绑定模板</span>
-        <select v-model="form.template_id" class="hb-select" required>
-          <option value="" disabled>选择模板</option>
-          <option v-for="b in boundTemplates" :key="b.template_id" :value="b.template_id">{{ b.template_name }}</option>
-        </select>
-      </label>
-      <label class="hb-field">
         <span>期望间隔（秒）</span>
         <input v-model.number="form.interval_secs" class="hb-input" type="number" min="1" max="2592000" required />
       </label>
@@ -117,16 +120,66 @@ const save = async () => {
         <span>宽限秒数（grace_secs）</span>
         <input v-model.number="form.grace_secs" class="hb-input" type="number" min="0" max="86400" required />
       </label>
+      <label class="hb-field full">
+        <span>通知方式</span>
+        <select v-model="form.template_id" class="hb-select">
+          <option value="">系统内置失联/恢复卡片（推荐，免配模板）</option>
+          <option v-for="t in templates" :key="t.id" :value="String(t.id)">
+            自定义模板：{{ t.name }}（{{ t.format || 'text' }}）
+          </option>
+        </select>
+      </label>
     </div>
 
-    <p class="hb-muted" style="margin: 0" v-pre>
-      失联或恢复时将复用关联任务与模板投递变量：<code>heartbeat</code>、<code>status</code>（<code>down</code> / <code>recovered</code>）、<code>last_ping_at</code>、<code>at</code>（UTC）。
+    <div class="hb-subbox">
+      <div>
+        <div class="hb-muted" style="margin-bottom: 5px">主渠道（必填，并发投递，默认同步重试 3 次）</div>
+        <div class="hb-chip-group">
+          <button
+            v-for="c in channels"
+            :key="'hp-' + c.id"
+            type="button"
+            class="hb-chip"
+            :class="{ active: form.channel_ids.includes(c.id) }"
+            :disabled="form.fallback_channel_ids.includes(c.id)"
+            :title="form.fallback_channel_ids.includes(c.id) ? '已选为备用降级渠道，主备渠道互斥' : ''"
+            @click="toggleChannel(form.channel_ids, form.fallback_channel_ids, c.id)"
+          >
+            {{ c.name }}
+          </button>
+          <span v-if="!channels.length" class="hb-muted">请先添加渠道</span>
+        </div>
+      </div>
+      <div>
+        <div class="hb-muted" style="margin-bottom: 5px">备用降级渠道（可选，与主渠道互斥，仅主渠道全部终态失败后按序尝试）</div>
+        <div class="hb-chip-group">
+          <button
+            v-for="c in channels"
+            :key="'hf-' + c.id"
+            type="button"
+            class="hb-chip fb"
+            :class="{ active: form.fallback_channel_ids.includes(c.id) }"
+            :disabled="form.channel_ids.includes(c.id)"
+            :title="form.channel_ids.includes(c.id) ? '已选为主渠道，主备渠道互斥' : ''"
+            @click="toggleChannel(form.fallback_channel_ids, form.channel_ids, c.id)"
+          >
+            {{ c.name }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <p v-if="form.template_id === ''" class="hb-muted" style="margin: 0">
+      内置通知会按全局显示时区自动生成清晰的失联/恢复 Markdown 卡片（含监控对象、周期+宽限、超期/失联时长与上次心跳，纯文本渠道自动降级）。
+    </p>
+    <p v-else class="hb-muted" style="margin: 0" v-pre>
+      自定义模板将注入 12 个变量：<code>heartbeat</code>、<code>status</code>（<code>down</code> / <code>recovered</code>）、<code>event</code>、<code>interval_secs</code>、<code>grace_secs</code>、<code>overdue_secs</code>、<code>downtime_secs</code>、<code>last_ping_at</code>（UTC）、<code>at</code>（UTC）、<code>last_ping_at_local</code>、<code>at_local</code>、<code>tz_label</code>。
     </p>
 
     <div class="hb-spread">
       <label class="hb-check">
         <input type="checkbox" v-model="form.enabled" />
-        启用监控
+        启用监控（停用后重新启用将重置超时起算窗口）
       </label>
       <div class="hb-row">
         <button type="button" class="hb-btn" @click="emit('cancel')">取消</button>

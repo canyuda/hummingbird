@@ -300,3 +300,54 @@ export const runtimeChipText = (overview) => {
   const kb = Math.round((Number(rt.db_bytes) || 0) / 1024)
   return `SQLite ${kb}KB · 运行 ${fmtUptime(rt.uptime_secs)}`
 }
+
+export const DISPLAY_TZ_OPTIONS = [
+  { value: '-720', label: 'UTC-12（国际日期变更线西）' },
+  { value: '-480', label: 'UTC-8（洛杉矶冬令）' },
+  { value: '-300', label: 'UTC-5（纽约冬令）' },
+  { value: '0', label: 'UTC（协调世界时）' },
+  { value: '60', label: 'UTC+1（柏林/巴黎冬令）' },
+  { value: '330', label: 'UTC+5:30（印度标准时间）' },
+  { value: '420', label: 'UTC+7（曼谷/雅加达）' },
+  { value: '480', label: 'UTC+8（北京/上海/新加坡）' },
+  { value: '540', label: 'UTC+9（东京/首尔）' },
+  { value: '600', label: 'UTC+10（悉尼冬令）' },
+  { value: '720', label: 'UTC+12（奥克兰冬令）' },
+]
+
+export const tzLabel = (offsetMin = 480) => {
+  const m = Number(offsetMin ?? 480)
+  if (!Number.isFinite(m) || m === 0) return 'UTC'
+  const sign = m > 0 ? '+' : '-'
+  const abs = Math.abs(Math.round(m))
+  const h = Math.floor(abs / 60)
+  const rem = abs % 60
+  return rem === 0 ? `UTC${sign}${h}` : `UTC${sign}${h}:${String(rem).padStart(2, '0')}`
+}
+
+export const formatUtcByOffset = (utcStr, offsetMin = 480) => {
+  if (!utcStr) return ''
+  const s = String(utcStr).trim()
+  const match = s.match(/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/)
+  if (!match) return s
+  const off = Number.isFinite(Number(offsetMin)) ? Math.round(Number(offsetMin)) : 480
+  const utcMs = Date.UTC(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3]),
+    Number(match[4]),
+    Number(match[5]),
+    Number(match[6]),
+  )
+  const shifted = new Date(utcMs + off * 60_000)
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())} ${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())}`
+}
+
+export const formatHeartbeatRoute = (hb, channels) => {
+  const map = new Map((channels || []).map((c) => [c.id, c.name]))
+  const toNames = (ids) => (Array.isArray(ids) ? ids.map((id) => map.get(id) || `#${id}`).join('、') : '')
+  const pri = toNames(hb?.channel_ids) || '未选渠道'
+  const fb = toNames(hb?.fallback_channel_ids)
+  return fb ? `${pri}（备：${fb}）` : pri
+}

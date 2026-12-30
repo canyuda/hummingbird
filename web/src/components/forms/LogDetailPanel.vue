@@ -2,9 +2,11 @@
 <script setup>
 import { ref } from 'vue'
 import HbIcon from '../HbIcon.vue'
+import { formatUtcByOffset, tzLabel } from '../../shared/constants'
 
 const props = defineProps({
   detail: { type: Object, required: true },
+  tzOffsetMin: { type: [Number, String], default: 480 },
   api: { type: Function, required: true },
   notify: { type: Function, required: true },
 })
@@ -39,9 +41,9 @@ const replay = async () => {
     </div>
 
     <div class="hb-form-grid">
-      <div class="hb-muted">任务：<strong>{{ detail.task || '#' + (detail.task_id ?? '-') }}</strong></div>
+      <div class="hb-muted">来源/任务：<strong>{{ detail.task || (detail.task_id ? '#' + detail.task_id : '失联告警') }}</strong></div>
       <div class="hb-muted">渠道：<strong>{{ detail.channel || '#' + (detail.channel_id ?? '-') }}</strong></div>
-      <div class="hb-muted">时间 (UTC)：<strong>{{ detail.created_at }}</strong></div>
+      <div class="hb-muted">时间 ({{ tzLabel(tzOffsetMin) }})：<strong>{{ formatUtcByOffset(detail.created_at, tzOffsetMin) }}</strong></div>
       <div class="hb-muted">记录 ID：<strong>#{{ detail.id }}</strong></div>
     </div>
 

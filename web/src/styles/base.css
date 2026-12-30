@@ -432,6 +432,12 @@ code, pre, .hb-mono {
   cursor: pointer;
 }
 
+.hb-chip:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+  border-style: dashed;
+}
+
 .hb-chip.active {
   background: var(--hb-accent);
   border-color: var(--hb-accent);
