@@ -112,7 +112,7 @@ const onSaved = () => {
           <div style="font-weight: 700; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
             {{ settings.site_title || '蜂鸟' }}
           </div>
-          <div class="hb-muted" style="font-size: 11px">v{{ overview?.runtime?.version || '0.5.0' }}</div>
+          <div class="hb-muted" style="font-size: 11px">v{{ overview?.runtime?.version || '0.5.1' }}</div>
         </div>
       </div>
 

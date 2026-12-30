@@ -1,4 +1,5 @@
-# 构建打包：push/PR 跑测试，打 tag v* 时矩阵构建并把压缩包发布到 GitHub Release。
+# 构建打包：push/PR 跑测试，打 tag v* 时矩阵构建五平台二进制并复用其中三架构 Linux 产物构建 Docker 镜像，
+# Docker 镜像双推 GHCR + Docker Hub 且匿名拉取校验通过后，才创建 GitHub Release（仅合并 main 不产镜像）。
 # 五目标：Linux musl 三件套（zigbuild 交叉编译）+ Windows MSVC + macOS arm64。
 # web/dist 已入库，前端产物随源码走，CI 无需 npm。
 name: Build & Release
@@ -12,7 +13,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write # tag 构建时创建 Release 并上传产物
+  contents: read # 最小权限；release / docker job 按需单独提权
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -38,33 +39,33 @@ jobs:
 
   build:
     name: Build ${{ matrix.platform }}
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false # 一个目标失败不影响其余目标产出
       matrix:
         include:
           # platform = 产物文件名（对用户友好）；target = Rust 目标三元组（编译用）
-          # ⚠️ 暂时只构建 linux-arm64（Pi 64 位）；其余四个目标临时关闭，需恢复时取消注释
-          # - target: x86_64-unknown-linux-musl # 通用 Linux 服务器（静态链接）
-          #   platform: linux-amd64
-          #   os: ubuntu-latest
-          #   zig: true
-          - target: aarch64-unknown-linux-musl # 树莓派 64 位系统 / ARM 云主机
+          - target: x86_64-unknown-linux-musl # 通用 Linux 服务器（静态链接）
+            platform: linux-amd64
+            os: ubuntu-latest
+            zig: true
+          - target: aarch64-unknown-linux-musl # ARM64 Linux（树莓派 64 位 / ARM 开发板 / ARM 云主机）
             platform: linux-arm64
             os: ubuntu-latest
             zig: true
-          # - target: armv7-unknown-linux-musleabihf # 树莓派 32 位系统（armhf；纯 musl 目标无预编译 std）
-          #   platform: linux-armv7
-          #   os: ubuntu-latest
-          #   zig: true
-          # - target: x86_64-pc-windows-msvc # Windows
-          #   platform: windows-amd64
-          #   os: windows-latest
-          #   zig: false
-          # - target: aarch64-apple-darwin # macOS Apple Silicon
-          #   platform: macos-arm64
-          #   os: macos-latest
-          #   zig: false
+          - target: armv7-unknown-linux-musleabihf # ARMv7 Linux（树莓派 32 位 / armhf）
+            platform: linux-armv7
+            os: ubuntu-latest
+            zig: true
+          - target: x86_64-pc-windows-msvc # Windows
+            platform: windows-amd64
+            os: windows-latest
+            zig: false
+          - target: aarch64-apple-darwin # macOS Apple Silicon
+            platform: macos-arm64
+            os: macos-latest
+            zig: false
     steps:
       - uses: actions/checkout@v4
 
@@ -110,8 +111,10 @@ jobs:
           fi
           # 逐产物生成 .sha256（scripts/upgrade.sh 据此校验下载完整性）
           # 注意：用 if 而非 [ ] && ——glob 未命中时 [ -e ] 返回 1 会触发 set -e
+          SHA256="sha256sum"
+          command -v sha256sum >/dev/null 2>&1 || SHA256="shasum -a 256"
           for f in hummingbird-*.tar.gz hummingbird-*.zip; do
-            if [ -e "$f" ]; then sha256sum "$f" > "$f.sha256"; fi
+            if [ -e "$f" ]; then $SHA256 "$f" > "$f.sha256"; fi
           done
 
       - name: Upload artifact
@@ -123,13 +126,14 @@ jobs:
             hummingbird-*.zip
             hummingbird-*.sha256
 
-  # 汇总发布（仅 tag）：聚合五平台产物，生成 checksums.txt，
-  # 并把校验和写进 Release 正文（正文与附件同批生成，便于人工比对）
+  # 汇总发布（仅 tag）：聚合五平台产物，生成 checksums.txt；Docker 镜像推送并通过匿名拉取校验后才发 Release
   release:
     name: Release
-    needs: [test, build]
+    needs: [test, build, docker]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -144,11 +148,21 @@ jobs:
           shopt -s nullglob
           files=(hummingbird-*.tar.gz hummingbird-*.zip)
           if [ ${#files[@]} -gt 0 ]; then sha256sum "${files[@]}" > checksums.txt; fi
+          VER="${GITHUB_REF_NAME#v}"
+          REPO_LC="${GITHUB_REPOSITORY,,}"
           {
             echo '## 升级'
             echo
             echo '```bash'
             echo 'curl -fsSL https://raw.githubusercontent.com/canyuda/hummingbird/main/scripts/upgrade.sh | sudo bash'
+            echo '```'
+            echo
+            echo '## Docker（linux/amd64 · linux/arm64 · linux/arm/v7）'
+            echo
+            echo '```bash'
+            echo "docker pull canyuda/hummingbird:${VER}"
+            echo '# 或从 GHCR 拉取：'
+            echo "docker pull ghcr.io/${REPO_LC}:${VER}"
             echo '```'
             echo
             echo '## 校验和（sha256）'
@@ -167,3 +181,140 @@ jobs:
             assets/hummingbird-*.zip
             assets/hummingbird-*.sha256
             assets/checksums.txt
+
+  # 多架构 Docker 镜像双推（仅 tag）：复用 build job 的三架构 Linux musl 产物，免 QEMU 源码编译
+  # Docker Hub 为必需源（与 compose 默认 image、Release 说明一致）；双 registry 匿名 manifest 校验通过后才允许 release 发布
+  docker:
+    name: Docker (GHCR + Docker Hub)
+    needs: [test, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check registry secrets and resolve image targets
+        id: targets
+        shell: bash
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DH_USER" ] || [ -z "$DH_TOKEN" ]; then
+            echo "::error::必须配置 DOCKERHUB_USERNAME 和 DOCKERHUB_TOKEN（compose 默认与 Release 说明均从 Docker Hub 拉取）。" >&2
+            exit 1
+          fi
+          {
+            echo "images<<EOF"
+            echo "ghcr.io/${GH_REPO,,}"
+            echo "docker.io/canyuda/hummingbird"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hummingbird-linux-*
+          path: assets
+          merge-multiple: true
+
+      - name: Prepare multi-arch build context
+        shell: bash
+        run: |
+          set -euo pipefail
+          extract() {
+            local pattern="$1"
+            local dest="$2"
+            local archive
+            archive=$(compgen -G "assets/$pattern" | head -n 1 || true)
+            if [ -z "$archive" ]; then
+              echo "错误：未找到产物 assets/$pattern" >&2
+              exit 1
+            fi
+            mkdir -p "$dest"
+            tar -xzf "$archive" -C "$dest" hummingbird
+            chmod 0755 "$dest/hummingbird"
+          }
+          extract 'hummingbird-*-linux-amd64.tar.gz' 'docker-ctx/dist/linux/amd64'
+          extract 'hummingbird-*-linux-arm64.tar.gz' 'docker-ctx/dist/linux/arm64'
+          extract 'hummingbird-*-linux-armv7.tar.gz' 'docker-ctx/dist/linux/arm/v7'
+          ls -lh docker-ctx/dist/linux/amd64/hummingbird docker-ctx/dist/linux/arm64/hummingbird docker-ctx/dist/linux/arm/v7/hummingbird
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.targets.outputs.images }}
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-ctx
+          file: docker/Dockerfile.release
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      # 直接以匿名 Bearer token 发 HEAD manifest（不下载镜像层、不走本地登录态、不消耗 Docker Hub blob 拉取配额）。
+      # GHCR 新 package 默认私有；校验失败会阻断下游 release，改好可见性后 Re-run failed jobs 即可（推送幂等）。
+      - name: Verify anonymous manifest access
+        shell: bash
+        run: |
+          set -euo pipefail
+          GH_REPO_LC="${GITHUB_REPOSITORY,,}"
+          VER="${GITHUB_REF_NAME#v}"
+          ACCEPT='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
+
+          check_manifest() {
+            local token_url="$1" manifest_url="$2" label="$3"
+            local token code
+            token=$(curl -fsSL --max-time 20 "$token_url" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("token") or d.get("access_token") or "")' 2>/dev/null || true)
+            code="000"
+            if [ -n "$token" ]; then
+              code=$(curl -sS -I -o /dev/null -w '%{http_code}' --max-time 20 \
+                -H "Authorization: Bearer $token" -H "Accept: $ACCEPT" "$manifest_url" 2>/dev/null || true)
+            fi
+            echo "$label -> HTTP $code ($manifest_url)"
+            [ "$code" = "200" ]
+          }
+
+          for tag in "$VER" latest; do
+            if ! check_manifest \
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:${GH_REPO_LC}:pull" \
+              "https://ghcr.io/v2/${GH_REPO_LC}/manifests/${tag}" \
+              "GHCR ${GH_REPO_LC}:${tag}"; then
+              echo "::error::GHCR 镜像 ${GH_REPO_LC}:${tag} 不可匿名访问。若是首次推送（GHCR 默认私有），请到 GitHub Packages → hummingbird → Package settings 将 Visibility 改为 Public；若 HTTP 429/网络错误可稍后直接 Re-run failed jobs。" >&2
+              exit 1
+            fi
+            if ! check_manifest \
+              "https://auth.docker.io/token?service=registry.docker.io&scope=repository:canyuda/hummingbird:pull" \
+              "https://registry-1.docker.io/v2/canyuda/hummingbird/manifests/${tag}" \
+              "Docker Hub canyuda/hummingbird:${tag}"; then
+              echo "::error::Docker Hub 镜像 canyuda/hummingbird:${tag} 不可匿名访问。请确认 Docker Hub 已存在公开仓库 canyuda/hummingbird（必要时先在 Hub 手动创建 Public 仓库）且登录账号有推送权限；若 HTTP 429/网络错误可稍后直接 Re-run failed jobs。" >&2
+              exit 1
+            fi
+          done

@@ -61,7 +61,7 @@ Web 管理台内置 **4 套布局与交互范式迥异的主题**，可在「设
 
 - 支持模板 `format`（`text` | `markdown`），原生支持渠道走富文本协议，不支持的渠道自动优雅降级为纯文本；SMTP Markdown 输出转义安全 HTML `multipart/alternative` 邮件。
 - 通用 `webhook` 支持自定义 `headers` 与 `secret`（`X-Hummingbird-Signature: sha256=<hex>`），Bark / ntfy / Telegram 支持常用可选高级参数；敏感字段与敏感头名对称脱敏还原。
-- 每个渠道支持独立 HTTP/SOCKS 代理（如 Telegram 走本机 [mihomo](https://github.com/MetaCubeX/mihomo)）与可选 `rate_limit_per_min` 令牌桶限频（超额自动入队延迟投递）；被任务主/备渠道引用时拒绝删除（`409`）。
+- 各 HTTP 渠道支持独立 HTTP/SOCKS 代理（SMTP 邮件渠道除外；如 Telegram 走本机 [mihomo](https://github.com/MetaCubeX/mihomo)）与可选 `rate_limit_per_min` 令牌桶限频（超额自动入队延迟投递）；被任务主/备渠道引用时拒绝删除（`409`）。
 - 支持绑定级 `fallback_channel_ids` 主备降级：仅当全部主渠道均终态失败时才依次触发备用渠道。
 
 ## 🚀 快速开始
@@ -72,6 +72,19 @@ Web 管理台内置 **4 套布局与交互范式迥异的主题**，可在「设
 cargo build --release
 ./target/release/hummingbird
 ```
+
+或使用 Docker Compose 启动（默认拉取 `linux/amd64` / `linux/arm64` / `linux/arm/v7` 三架构预编译镜像，数据持久化在 `./data/hummingbird.db`）：
+
+```bash
+docker compose -f docker/docker-compose.yml up -d
+# 改用 GHCR（取消下面两行注释；后续 pull/up 也须先 export 同一 HB_IMAGE，否则会切回 Docker Hub）：
+# export HB_IMAGE=ghcr.io/canyuda/hummingbird:latest
+# docker compose -f docker/docker-compose.yml up -d
+docker compose -f docker/docker-compose.yml logs hummingbird                               # 查看首次生成的 admin 初始密码
+docker compose -f docker/docker-compose.yml exec hummingbird hummingbird reset-password    # 重置 admin 密码
+```
+
+Docker 镜像随新的 `v*` tag 发布；若当前代码尚未发布带 Docker 镜像的新 tag，请先用上方 `cargo build --release` 运行，或取消 `docker/docker-compose.yml` 中 `build:` 三行注释后执行 `docker compose -f docker/docker-compose.yml up -d --build` 本地构建镜像。
 
 首次启动会在 stdout 打印 admin 初始密码（仅一次），浏览器打开 `http://<host>:8080` 登录后强制改密。
 
@@ -216,6 +229,7 @@ bash tests/e2e.sh     # macOS/Linux Shell 端到端测试（含 release 空闲 R
 hummingbird/
 ├── Cargo.toml               # workspace + 极致省内存 release profile
 ├── CONTEXT.md               # 纯领域词汇表
+├── docker/                  # Docker 部署文件（Dockerfile / Dockerfile.release / docker-compose.yml / Dockerfile.dockerignore）
 ├── crates/server/           # 后端（tiny_http + ureq + rusqlite + minijinja + lettre，同步栈）
 │   ├── src/lib.rs           # AppState / 路由 dispatch / 优雅退出
 │   ├── src/main.rs          # 薄二进制入口

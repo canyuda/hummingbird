@@ -99,7 +99,7 @@ const activeLever = computed(() => (props.maintState.active ? props.maintState.m
             <div>
               <div class="hw-title">{{ settings.site_title || '蜂鸟 Hummingbird' }}</div>
               <div class="hw-sub">
-                v{{ overview?.runtime?.version || '0.5.0' }} · DB v{{ overview?.runtime?.schema_version ?? 4 }} ·
+                v{{ overview?.runtime?.version || '0.5.1' }} · DB v{{ overview?.runtime?.schema_version ?? 4 }} ·
                 SQLite {{ fmtBytes(overview?.runtime?.db_bytes) }} · 运行 {{ fmtUptime(overview?.runtime?.uptime_secs) }}
               </div>
             </div>

@@ -1,0 +1,46 @@
+# 蜂鸟（Hummingbird）Docker Compose 部署示例（默认拉取三架构预编译镜像）
+# 在仓库根目录启动：docker compose -f docker/docker-compose.yml up -d
+# 或进入 docker 目录启动：cd docker && docker compose up -d
+# 升级镜像：docker compose -f docker/docker-compose.yml pull && docker compose -f docker/docker-compose.yml up -d
+# 查看首次生成的 admin 初始密码：docker compose -f docker/docker-compose.yml logs hummingbird
+# 重置 admin 密码：docker compose -f docker/docker-compose.yml exec hummingbird hummingbird reset-password
+# 改用 GHCR：先 export HB_IMAGE=ghcr.io/canyuda/hummingbird:latest，后续每次 pull/up 都须保持该环境变量（或直接改下方 image 值）
+# 注意：预编译镜像随新的 v* tag 发布；尚未发新 tag 时可取消下方 build 注释执行 docker compose -f docker/docker-compose.yml up -d --build
+
+services:
+  hummingbird:
+    # 默认从 Docker Hub 拉取（linux/amd64、linux/arm64、linux/arm/v7）
+    # 改用 GHCR 时由上方 export 的 HB_IMAGE 覆盖；若改回不带 HB_IMAGE 的 pull/up，Compose 会切回 Docker Hub 镜像重建容器
+    image: ${HB_IMAGE:-canyuda/hummingbird:latest}
+    # 如需改为本地源码构建，取消下面三行注释并执行：docker compose -f docker/docker-compose.yml up -d --build
+    # build:
+    #   context: ..
+    #   dockerfile: docker/Dockerfile
+    container_name: hummingbird
+    restart: unless-stopped
+    ports:
+      - "${HB_HOST_PORT:-8080}:8080"
+    volumes:
+      # SQLite 数据文件（含 -wal / -shm）持久化。相对宿主路径以 compose 文件所在目录（docker/）为基准，建议传绝对路径：
+      # 默认 ../data 即仓库根 data/；单文件拷出部署可传 HB_DATA_DIR=./data，也可直接改为 ./data:/data
+      - ${HB_DATA_DIR:-../data}:/data
+    environment:
+      HB_PORT: "8080"
+      HB_DB_PATH: "/data/hummingbird.db"
+      # 可选：保护 /metrics 端点（留空则公开只读）
+      # HB_METRICS_TOKEN: "change-me"
+      # 可选：位于 Nginx / Caddy / Cloudflare 等反向代理后时设为 1，以正确识别客户端 IP
+      # HB_TRUST_PROXY: "1"
+      # 可选：并发请求硬上限（默认 64，超限快返 503）
+      # HB_MAX_CONCURRENCY: "64"
+    # 内存兜底（常态空闲 RSS < 16 MB，与 systemd MemoryMax=64M 保持一致）
+    mem_limit: 64m
+    # 日志轮转上限（最多保留 3 × 10 MB，防止小盘/SD 卡被日志撑满）
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # 如需容器内 HTTP 渠道走宿主机本地代理（SMTP 不支持 proxy 字段；如 mihomo 127.0.0.1:7890），取消下方注释并在渠道 proxy 填 http://host.docker.internal:7890
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"

@@ -1,0 +1,21 @@
+# CI 多架构发布专用镜像：直接打包 cargo-zigbuild 已编译好的三架构二进制（免 QEMU 源码编译）
+FROM alpine:3.21
+
+ARG TARGETPLATFORM
+
+# ureq / lettre 已静态内嵌 webpki-roots，无需系统 ca-certificates；WORKDIR /data 会自动建目录（零 RUN，免 QEMU）
+COPY dist/${TARGETPLATFORM}/hummingbird /usr/local/bin/hummingbird
+
+WORKDIR /data
+
+ENV HB_PORT=8080 \
+    HB_DB_PATH=/data/hummingbird.db
+
+EXPOSE 8080
+
+VOLUME ["/data"]
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD wget -qO- "http://127.0.0.1:${HB_PORT:-8080}/api/health" >/dev/null 2>&1 || exit 1
+
+ENTRYPOINT ["/usr/local/bin/hummingbird"]

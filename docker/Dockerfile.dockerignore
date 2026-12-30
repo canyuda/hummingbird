@@ -1,0 +1,20 @@
+# BuildKit 专用忽略清单（与 docker/Dockerfile 同名绑定，规则相对于仓库根目录构建上下文）
+.git
+.github
+.agent
+target/
+bin/
+data/
+web/node_modules/
+web/.env.local
+docs/
+examples/
+openspec/
+tests/
+scripts/
+docker/
+原型/
+*.db
+*.db-wal
+*.db-shm
+debug.log

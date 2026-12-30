@@ -61,7 +61,7 @@ DingTalk Bot · WeCom Bot · WeCom App (delivers straight into WeChat) · Feishu
 
 - Supports template `format` (`text` | `markdown`): Markdown-capable channels send native rich text; text-only channels gracefully degrade to readable plain text; SMTP Markdown sends escaped safe-HTML `multipart/alternative` emails.
 - Generic `webhook` supports custom `headers` and `secret` (`X-Hummingbird-Signature: sha256=<hex>`); Bark / ntfy / Telegram support common optional advanced fields; secrets and sensitive header names are symmetrically masked and restored.
-- Each channel supports an optional HTTP/SOCKS proxy (e.g. Telegram via local [mihomo](https://github.com/MetaCubeX/mihomo)) and optional `rate_limit_per_min` token-bucket throttling (excess deliveries defer to the queue); deleting a channel referenced by any task primary/fallback binding returns `409`.
+- HTTP channels support an optional HTTP/SOCKS proxy (except SMTP email; e.g. Telegram via local [mihomo](https://github.com/MetaCubeX/mihomo)) and optional `rate_limit_per_min` token-bucket throttling (excess deliveries defer to the queue); deleting a channel referenced by any task primary/fallback binding returns `409`.
 - Bindings support optional `fallback_channel_ids`: backup channels are tried sequentially only when **all** primary channels terminally fail.
 
 ## 🚀 Quick Start
@@ -72,6 +72,19 @@ DingTalk Bot · WeCom Bot · WeCom App (delivers straight into WeChat) · Feishu
 cargo build --release
 ./target/release/hummingbird
 ```
+
+Or run with Docker Compose (pulls the 3-arch `linux/amd64` / `linux/arm64` / `linux/arm/v7` image by default; SQLite data persisted in `./data/hummingbird.db`):
+
+```bash
+docker compose -f docker/docker-compose.yml up -d
+# Use GHCR instead (uncomment the two lines below; later pull/up commands must also export the same HB_IMAGE, or Compose switches back to Docker Hub):
+# export HB_IMAGE=ghcr.io/canyuda/hummingbird:latest
+# docker compose -f docker/docker-compose.yml up -d
+docker compose -f docker/docker-compose.yml logs hummingbird                               # view initial admin password on first run
+docker compose -f docker/docker-compose.yml exec hummingbird hummingbird reset-password    # reset admin password
+```
+
+Docker images are published when a new `v*` tag is pushed. If your current commit has no Docker-enabled release tag yet, run `cargo build --release` above, or uncomment the three `build:` lines in `docker/docker-compose.yml` and run `docker compose -f docker/docker-compose.yml up -d --build` to build the image locally.
 
 On first start the initial admin password is printed to stdout (once). Open `http://<host>:8080`, sign in, and you'll be asked to change it.
 
@@ -216,6 +229,7 @@ bash tests/e2e.sh     # macOS/Linux shell E2E (includes release idle RSS check)
 hummingbird/
 ├── Cargo.toml               # workspace + memory-frugal release profile
 ├── CONTEXT.md               # pure domain glossary
+├── docker/                  # Docker deployment (Dockerfile / Dockerfile.release / docker-compose.yml / Dockerfile.dockerignore)
 ├── crates/server/           # backend (tiny_http + ureq + rusqlite + minijinja + lettre, sync stack)
 │   ├── src/lib.rs           # AppState / routing dispatch / graceful shutdown
 │   ├── src/main.rs          # thin binary entry point
