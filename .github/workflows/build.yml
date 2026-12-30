@@ -1,6 +1,6 @@
-# 构建打包：push/PR 跑测试，打 tag v* 时矩阵构建五平台二进制并复用其中三架构 Linux 产物构建 Docker 镜像，
+# 构建打包：push/PR 跑测试，打 tag v* 时矩阵构建四平台二进制并复用其中三架构 Linux 产物构建 Docker 镜像，
 # Docker 镜像双推 GHCR + Docker Hub 且匿名拉取校验通过后，才创建 GitHub Release（仅合并 main 不产镜像）。
-# 五目标：Linux musl 三件套（zigbuild 交叉编译）+ Windows MSVC + macOS arm64。
+# 四目标：Linux musl 三件套（zigbuild 交叉编译）+ Windows MSVC（macOS arm64 因 runner 太慢不再构建，注释保留备查）。
 # web/dist 已入库，前端产物随源码走，CI 无需 npm。
 name: Build & Release
 
@@ -62,10 +62,11 @@ jobs:
             platform: windows-amd64
             os: windows-latest
             zig: false
-          - target: aarch64-apple-darwin # macOS Apple Silicon
-            platform: macos-arm64
-            os: macos-latest
-            zig: false
+          # macOS arm64 不再构建（macOS runner 太慢）；以下保留注释备查
+          # - target: aarch64-apple-darwin
+          #   platform: macos-arm64
+          #   os: macos-latest
+          #   zig: false
     steps:
       - uses: actions/checkout@v4
 
@@ -126,7 +127,7 @@ jobs:
             hummingbird-*.zip
             hummingbird-*.sha256
 
-  # 汇总发布（仅 tag）：聚合五平台产物，生成 checksums.txt；Docker 镜像推送并通过匿名拉取校验后才发 Release
+  # 汇总发布（仅 tag）：聚合各启用平台产物，生成 checksums.txt；Docker 镜像推送并通过匿名拉取校验后才发 Release
   release:
     name: Release
     needs: [test, build, docker]

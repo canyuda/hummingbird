@@ -66,7 +66,7 @@ Web 管理台内置 **4 套布局与交互范式迥异的主题**，可在「设
 
 ## 🚀 快速开始
 
-**1. 构建并运行**（仓库已带前端构建产物，直接编译后端即可；也可从 [Releases](https://github.com/canyuda/hummingbird/releases/latest) 下载预编译二进制：linux-amd64 / arm64 / armv7、windows-amd64、macos-arm64）
+**1. 构建并运行**（仓库已带前端构建产物，直接编译后端即可；也可从 [Releases](https://github.com/canyuda/hummingbird/releases/latest) 下载预编译二进制：linux-amd64 / arm64 / armv7、windows-amd64；后续版本不再预构建 macOS arm64，macOS 用户请用下方命令本地编译）
 
 ```bash
 cargo build --release

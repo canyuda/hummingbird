@@ -66,7 +66,7 @@ DingTalk Bot · WeCom Bot · WeCom App (delivers straight into WeChat) · Feishu
 
 ## 🚀 Quick Start
 
-**1. Build and run** (the repo ships prebuilt frontend assets, so building the backend is enough; prebuilt binaries are on the [Releases](https://github.com/canyuda/hummingbird/releases/latest) page: linux-amd64 / arm64 / armv7, windows-amd64, macos-arm64)
+**1. Build and run** (the repo ships prebuilt frontend assets, so building the backend is enough; prebuilt binaries are on the [Releases](https://github.com/canyuda/hummingbird/releases/latest) page: linux-amd64 / arm64 / armv7, windows-amd64; future releases no longer prebuild macOS arm64, so on macOS please build locally with the command below)
 
 ```bash
 cargo build --release
