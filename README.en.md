@@ -46,7 +46,7 @@ The Web console ships with **4 distinct layout and interaction themes**. Click a
 
 - 🧠 **Tiny memory footprint** — pure synchronous Rust stack (`tiny_http` + `ureq` + `rusqlite` + `minijinja` + sync `lettre`), at most **1** Condvar timer thread, zero `tokio`/async runtime
 - 📦 **4.4 MB single binary** — embeds the 4-theme Vue 3 console plus 4 SIL OFL variable `.woff2` fonts (zero external CDNs); deploy by copying one file
-- 🍓 **Built for small devices** — verified on a Raspberry Pi 3B+ (1 GB), single-file SQLite (`v3`) storage with zero-dependency cross-platform `runtime.rss_bytes` telemetry, streaming online `VACUUM INTO` hot backup and JSON config export/import
+- 🍓 **Built for low-memory devices** — verified on a Raspberry Pi 3B+ (1 GB), single-file SQLite (`v3`) storage with zero-dependency cross-platform `runtime.rss_bytes` telemetry, streaming online `VACUUM INTO` hot backup and JSON config export/import
 
 | Metric | Target | Measured |
 |---|---|---|
@@ -153,7 +153,7 @@ Push logs are pruned automatically (lazy), no maintenance needed.
 
 ## 🔄 Upgrade / Backup / Uninstall
 
-**Upgrade** — one command on the Pi (detects the architecture → downloads → verifies sha256 → backs up the old binary as `hummingbird.bak` → replaces and restarts the service; data untouched):
+**Upgrade** — one command on the target host (detects the architecture → downloads → verifies sha256 → backs up the old binary as `hummingbird.bak` → replaces and restarts the service; data untouched):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/canyuda/hummingbird/main/scripts/upgrade.sh | sudo bash
@@ -187,7 +187,7 @@ cargo build --release            # native binary at target/release/hummingbird
 # Only needed when you change the frontend (assets get embedded into the binary)
 cd web && npm install && npm run build && cd ..
 
-# Cross-compile for Raspberry Pi (requires: cargo install cargo-zigbuild && brew install zig)
+# Cross-compile to ARM Linux (e.g. Raspberry Pi; requires: cargo install cargo-zigbuild && brew install zig)
 rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
 cargo zigbuild --release --target aarch64-unknown-linux-musl      # 64-bit systems
 cargo zigbuild --release --target armv7-unknown-linux-musleabihf  # 32-bit systems

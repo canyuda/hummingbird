@@ -16,7 +16,7 @@
 
 ---
 
-蜂鸟是一个自托管的消息推送网关：一个 **4.4 MB**（Windows x64 `v0.5.0` 实测，含四套主题前端与本地字体；macOS arm64 基线 3.0 MB）的单文件二进制，常驻内存基线约 **7–10 MB**（目标 `< 16 MB`），在树莓派 3B+（1 GB 内存）这样的小设备上稳跑。脚本、定时任务、监控系统只管调一个 HTTP 接口，模板渲染（`minijinja`）、告警降噪、全局维护模式、失联告警（Heartbeat）、13 渠道分发（含 Markdown / SMTP HTML / Webhook HMAC 签名与自定义头 / 限频 / 主备降级）、代理、队列与日志检索都交给它。
+蜂鸟是一个自托管的消息推送网关：一个 **4.4 MB**（Windows x64 `v0.5.0` 实测，含四套主题前端与本地字体；macOS arm64 基线 3.0 MB）的单文件二进制，常驻内存基线约 **7–10 MB**（目标 `< 16 MB`），在树莓派 3B+（1 GB 内存）这样的小内存设备上稳跑。脚本、定时任务、监控系统只管调一个 HTTP 接口，模板渲染（`minijinja`）、告警降噪、全局维护模式、失联告警（Heartbeat）、13 渠道分发（含 Markdown / SMTP HTML / Webhook HMAC 签名与自定义头 / 限频 / 主备降级）、代理、队列与日志检索都交给它。
 
 ## 📸 界面预览（内置四套可切换主题）
 
@@ -46,7 +46,7 @@ Web 管理台内置 **4 套布局与交互范式迥异的主题**，可在「设
 
 - 🧠 **超低常驻内存** —— 纯同步 Rust 栈（`tiny_http` + `ureq` + `rusqlite` + `minijinja` + 同步 `lettre`），仅维护 **1 条** Condvar 单定时线程，零 `tokio`/async 运行时
 - 📦 **4.4 MB 单二进制** —— 内嵌四套主题 Vue 3 管理台与 4 款 SIL OFL 本地 `.woff2` 字体（零外链 CDN），`scp` 一个文件即完成部署
-- 🍓 **为小设备而生** —— 树莓派 3B+（1 GB）实测可跑，SQLite 单文件存储（`v3`），支持全平台零新依赖 `runtime.rss_bytes` 遥测、`VACUUM INTO` 文件流式在线热备份与配置 JSON 导入导出
+- 🍓 **为小内存设备而生** —— 树莓派 3B+（1 GB）实测可跑，SQLite 单文件存储（`v3`），支持全平台零新依赖 `runtime.rss_bytes` 遥测、`VACUUM INTO` 文件流式在线热备份与配置 JSON 导入导出
 
 | 指标 | 目标 | 实测 |
 |---|---|---|
@@ -153,7 +153,7 @@ HB_DB_PATH=/data/hb.db HB_PORT=9000 ./hummingbird   # 前台运行
 
 ## 🔄 升级 / 备份 / 卸载
 
-**升级**——树莓派上一条命令（自动识别架构 → 下载 → sha256 校验 → 旧版备份为 `hummingbird.bak` → 替换并重启服务，数据不动）：
+**升级**——目标机上一条命令（自动识别架构 → 下载 → sha256 校验 → 旧版备份为 `hummingbird.bak` → 替换并重启服务，数据不动）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/canyuda/hummingbird/main/scripts/upgrade.sh | sudo bash
@@ -187,7 +187,7 @@ cargo build --release            # 本机可执行文件 target/release/hummingb
 # 修改前端时才需要重新构建（产物会内嵌进二进制）
 cd web && npm install && npm run build && cd ..
 
-# 树莓派交叉编译（需先: cargo install cargo-zigbuild && brew install zig）
+# 交叉编译到 ARM Linux（树莓派等；需先: cargo install cargo-zigbuild && brew install zig）
 rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
 cargo zigbuild --release --target aarch64-unknown-linux-musl      # 64 位系统
 cargo zigbuild --release --target armv7-unknown-linux-musleabihf  # 32 位系统

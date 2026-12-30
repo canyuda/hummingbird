@@ -1,6 +1,6 @@
 # AGENTS.md（蜂鸟工作区）
 
-极致省内存的多渠道消息推送网关（Rust workspace，单二进制内嵌 Web 管理台），目标设备：树莓派 3B+（1 GB）。
+极致省内存的多渠道消息推送网关（Rust workspace，单二进制内嵌 Web 管理台），目标设备：任何小内存设备——内存总量很小、或只匀得出几十 MB 给常驻服务的机器（开发板、NAS、旧电脑、最低配 VPS 都算）；树莓派 3B+ 只是起点与首个实测样机。
 
 ## 常用命令
 
@@ -23,7 +23,7 @@ cd web && npm run build      # 仅改前端时；产物输出 web/dist，经 rus
 
 ## 约定
 
-- 代码注释与文档用中文；注释中的"设计 §x"指向 `docs/自研消息网关设计文档.md`（v0.16，**改 auth / push / channels 等敏感区域前先读对应章节**）；纯领域术语定义见根目录 `CONTEXT.md`。
+- 代码注释与文档用中文；注释中的"设计 §x"指向 `docs/自研消息网关设计文档.md`（v0.18，**改 auth / push / channels 等敏感区域前先读对应章节**）；纯领域术语定义见根目录 `CONTEXT.md`。
 - 前端为极简 Vue3（纯 JS，无 router/pinia）：`web/src/App.vue` 负责外壳与会话/请求封装，各页面可拆分为 `web/src/components/*.vue`，最终仍打包为单份内嵌 `web/dist`。
 - `web/dist` 构建产物**有意入库**（保证 cargo build 开箱即用）：改前端后需重新构建并连同 dist 一起提交，不要把它加进 .gitignore。`*.db` 运行期数据绝不入库。
 - README 为中英双语（README.md / README.en.md），更新时两份保持同步。
