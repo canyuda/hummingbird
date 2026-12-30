@@ -12,4 +12,5 @@ bin/
 web/.env.local
 # Python 字节码缓存
 __pycache__/
-原型/
+# ZCode Sites 本地打包目录
+.zcode-site/

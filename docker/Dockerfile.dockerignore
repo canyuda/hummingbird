@@ -13,7 +13,7 @@ openspec/
 tests/
 scripts/
 docker/
-原型/
+site/
 *.db
 *.db-wal
 *.db-shm

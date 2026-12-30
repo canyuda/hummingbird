@@ -1,0 +1,808 @@
+<!doctype html>
+<html lang="zh-CN" data-zcode-design>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>蜂鸟 Hummingbird · 常驻 7.5 MB，送到 13 个渠道</title>
+<meta name="description" content="蜂鸟是自托管的多渠道消息推送网关：单个 4.4 MB 的二进制，常驻内存 7–10 MB，适合开发板、NAS、旧电脑、最低配 VPS（树莓派 3B+ 首个实测样机）。13 个渠道、模板渲染、去重降噪、主备降级、失败重试、失联告警，都交给它。">
+<!-- 字体：Instrument Sans（Latin 可变字重），Copyright 2022 The Instrument Sans Project Authors，SIL Open Font License 1.1；完整许可随附于 assets/OFL-Instrument-Sans.txt -->
+<style>
+@font-face{font-family:"Instrument Sans";font-style:normal;font-weight:400 700;font-display:swap;src:url("assets/instrument-sans-latin.woff2") format("woff2")}
+/* ───── tokens：色板取自管理台 hardware（纸感）与 studio（石墨）两套主题 ───── */
+:root{
+  --bg:#F2EFE9; --bg-glass:rgba(242,239,233,.9); --surface:#FAF8F4; --surface-alt:#E8E3D9;
+  --ink:#171716; --ink-soft:#3F3C37; --muted:#57534E;
+  --border:#D4CFC3; --border-strong:#9F9888;
+  --accent:#10B981; --accent-ink:#1B6246;
+  --dark:#101216; --dark-surface:#171A20; --dark-alt:#1E222A; --dark-code:#0C0E12;
+  --dark-border:#252A34; --dark-border-strong:#363E4D; --dark-ink:#ECEFF4; --dark-muted:#9AA4B4;
+  --code-ink:#D7DCE5; --code-muted:#7C8797; --code-str:#E6C088; --code-k:#6EE7B7;
+  --font-sans:"Instrument Sans","PingFang SC","Microsoft YaHei","Noto Sans SC",system-ui,sans-serif;
+  --font-mono:ui-monospace,"Cascadia Code","SF Mono",Menlo,Consolas,"PingFang SC","Microsoft YaHei",monospace;
+  --fs-12:12px; --fs-14:14px; --fs-16:16px; --fs-18:18px; --fs-22:22px; --fs-28:28px; --fs-40:40px; --fs-60:60px;
+  --s-1:4px; --s-2:8px; --s-3:12px; --s-4:16px; --s-6:24px; --s-8:32px; --s-12:48px; --s-16:64px; --s-24:96px;
+  --r-s:3px; --r-m:6px; --r-l:10px;
+  --ease:cubic-bezier(.2,0,0,1); --t-fast:100ms; --t-base:150ms; --t-enter:220ms;
+  --wrap:1160px;
+}
+/* ───── 基础 ───── */
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+html{-webkit-text-size-adjust:100%}
+section[id]{scroll-margin-top:72px}
+body{font-family:var(--font-sans);background:var(--bg);color:var(--ink);font-size:var(--fs-16);line-height:1.7;-webkit-font-smoothing:antialiased}
+img{max-width:100%;display:block}
+a{color:inherit}
+b,strong{font-weight:600}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+ul{list-style:none}
+code{font-family:var(--font-mono);font-size:.92em}
+.chan li,.guard li,.rules dt,.env td,.model{overflow-wrap:anywhere}
+.hero-note code{white-space:nowrap}
+p{text-wrap:pretty}
+.wrap{max-width:var(--wrap);margin:0 auto;padding:0 var(--s-8)}
+.skip{position:absolute;left:var(--s-4);top:var(--s-2);z-index:99;background:var(--ink);color:var(--surface);padding:10px 14px;border-radius:var(--r-s);text-decoration:none;transform:translateY(-300%);transition:transform var(--t-fast) var(--ease)}
+.skip:focus{transform:none}
+:focus-visible{outline:2px solid var(--accent-ink);outline-offset:3px}
+.dark :focus-visible{outline-color:var(--accent)}
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.mono{font-family:var(--font-mono);font-size:var(--fs-12);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);line-height:1.5}
+.dark .mono{color:var(--dark-muted)}
+.num{font-variant-numeric:tabular-nums}
+.ic{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.ic.fill{fill:currentColor;stroke:none}
+/* ───── 顶栏 ───── */
+.topbar{position:sticky;top:0;z-index:50;background:var(--bg-glass);-webkit-backdrop-filter:saturate(1.1) blur(8px);backdrop-filter:saturate(1.1) blur(8px);border-bottom:1px solid var(--border)}
+.topbar .wrap{display:flex;align-items:center;gap:var(--s-4);height:60px}
+.brand{display:inline-flex;align-items:center;gap:10px;text-decoration:none;font-weight:600;white-space:nowrap;letter-spacing:-.01em}
+.brand-mark{width:28px;height:28px;border-radius:7px;border:1px solid var(--border-strong);display:grid;place-items:center;color:var(--accent-ink);flex:none}
+.brand-mark .ic{width:18px;height:18px;stroke-width:1.55}
+.brand em{font-style:normal;font-weight:500;color:var(--muted)}
+.nav{display:flex;gap:2px;margin-left:var(--s-2);overflow-x:auto;scrollbar-width:none}
+.nav::-webkit-scrollbar{display:none}
+.nav a{text-decoration:none;font-size:var(--fs-14);font-weight:500;letter-spacing:.02em;color:var(--ink-soft);padding:8px 10px;border-radius:var(--r-s);white-space:nowrap;transition:background-color var(--t-fast) var(--ease),color var(--t-fast) var(--ease)}
+.nav a:hover{background:var(--surface-alt);color:var(--ink)}
+.top-right{margin-left:auto;display:flex;align-items:center;gap:var(--s-3);flex:none}
+.ver{font-family:var(--font-mono);font-size:var(--fs-12);letter-spacing:.02em;color:var(--muted);border:1px solid var(--border);padding:2px 8px;border-radius:999px;white-space:nowrap}
+.gh{display:inline-flex;align-items:center;gap:8px;font-size:var(--fs-14);font-weight:500;letter-spacing:.02em;text-decoration:none;padding:8px 12px;border:1px solid var(--border-strong);border-radius:var(--r-s);transition:background-color var(--t-fast) var(--ease)}
+.gh:hover{background:var(--surface)}
+/* ───── 按钮 ───── */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:44px;padding:0 18px;border-radius:var(--r-s);font-size:var(--fs-14);font-weight:600;letter-spacing:.02em;text-decoration:none;border:1px solid transparent;transition:background-color var(--t-fast) var(--ease),border-color var(--t-fast) var(--ease),transform var(--t-fast) var(--ease)}
+.btn:active{transform:translateY(1px)}
+.btn-ink{background:var(--ink);color:var(--surface);border-color:var(--ink)}
+.btn-ink:hover{background:var(--ink-soft)}
+.btn-ghost{border-color:var(--border-strong);color:var(--ink)}
+.btn-ghost:hover{background:var(--surface)}
+.dark .btn-ink{background:var(--dark-ink);color:var(--dark);border-color:var(--dark-ink)}
+.dark .btn-ink:hover{background:var(--dark-muted)}
+.dark .btn-ghost{border-color:var(--dark-border-strong);color:var(--dark-ink)}
+.dark .btn-ghost:hover{background:var(--dark-alt)}
+/* ───── Hero ───── */
+.hero{padding:var(--s-16) 0 var(--s-12)}
+.hero-grid{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:var(--s-12) var(--s-12);align-items:start}
+.hero-grid>div:first-child{padding-top:var(--s-6)}
+.hero h1{font-size:clamp(38px,4.6vw,var(--fs-60));line-height:1.12;letter-spacing:-.02em;font-weight:600;margin:var(--s-4) 0 var(--s-6)}
+.lede{font-size:var(--fs-18);line-height:1.75;color:var(--ink-soft);max-width:36em}
+.hero-actions{display:flex;flex-wrap:wrap;gap:var(--s-3);margin-top:var(--s-8)}
+.hero-note{margin-top:var(--s-4);font-size:var(--fs-14);color:var(--muted);line-height:1.6}
+/* ───── 仪表盘（Hero 右侧） ───── */
+.dark{background:var(--dark);color:var(--dark-ink)}
+.panel{background:var(--dark);color:var(--dark-ink);border-radius:var(--r-l);border:1px solid var(--dark-border-strong);overflow:hidden}
+.panel-head{display:flex;justify-content:space-between;gap:var(--s-3);padding:var(--s-3) 20px;border-bottom:1px solid var(--dark-border);font-family:var(--font-mono);font-size:var(--fs-12);letter-spacing:.06em;color:var(--dark-muted)}
+.panel-body{padding:var(--s-6) 20px var(--s-4)}
+.readout{display:flex;align-items:flex-end;justify-content:space-between;gap:var(--s-4);flex-wrap:wrap}
+.readout b{display:block;font-size:var(--fs-40);font-weight:600;letter-spacing:-.02em;line-height:1;font-variant-numeric:tabular-nums}
+.readout small{display:block;margin-top:var(--s-2);font-size:var(--fs-14);color:var(--dark-muted);line-height:1.5}
+.gauge-wrap{flex:1;min-width:180px;max-width:240px}
+.gauge{position:relative;height:8px;background:repeating-linear-gradient(90deg,var(--dark-alt) 0 14px,transparent 14px 18px)}
+.gauge i{position:absolute;left:0;top:0;bottom:0;width:47%;background:repeating-linear-gradient(90deg,var(--accent) 0 14px,transparent 14px 18px)}
+.gauge-cap{display:flex;justify-content:space-between;gap:var(--s-2);margin-top:6px;font-family:var(--font-mono);font-size:var(--fs-12);letter-spacing:.02em;color:var(--dark-muted);font-variant-numeric:tabular-nums}
+.legend{display:flex;gap:var(--s-6);flex-wrap:wrap;margin:var(--s-6) 0 var(--s-2);font-size:var(--fs-14);color:var(--dark-muted)}
+.legend span{display:inline-flex;align-items:center;gap:8px}
+.legend i{width:10px;height:10px;border-radius:2px;background:var(--dark-alt)}
+.legend .on{color:var(--dark-ink)}
+.legend .on i{background:var(--accent)}
+.mem{position:relative;margin-top:var(--s-2)}
+.mem .leader{position:absolute;left:5.9%;top:-8px;width:1px;height:8px;background:var(--accent)}
+.mem-svg{display:block;width:100%;height:auto}
+.mem-svg rect{fill:var(--dark-alt)}
+.mem-svg rect.lit{fill:var(--accent)}
+.mem-fallback{font-family:var(--font-mono);font-size:var(--fs-14);color:var(--dark-muted)}
+.axis{position:relative;height:20px;margin-top:6px;font-family:var(--font-mono);font-size:var(--fs-12);letter-spacing:.02em;color:var(--dark-muted);font-variant-numeric:tabular-nums}
+.axis span{position:absolute;top:0;transform:translateX(-50%)}
+.axis span:first-child{transform:none}
+.axis span:last-child{transform:none;right:0}
+.panel-foot{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--dark-border);border-top:1px solid var(--dark-border)}
+.panel-foot div{background:var(--dark-surface);padding:var(--s-3) 20px}
+.panel-foot span{display:block;font-family:var(--font-mono);font-size:var(--fs-12);letter-spacing:.04em;color:var(--dark-muted)}
+.panel-foot b{display:block;margin-top:2px;font-weight:600;font-size:var(--fs-16);font-variant-numeric:tabular-nums}
+/* ───── 规格带 ───── */
+.spec{border-bottom:1px solid var(--border)}
+.spec-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:1px;background:var(--border)}
+.spec-grid>div{background:var(--bg);padding:var(--s-6) var(--s-4)}
+.spec-grid>div:first-child{padding-left:0}
+.spec b{display:block;font-size:var(--fs-28);font-weight:600;letter-spacing:-.015em;line-height:1.1;font-variant-numeric:tabular-nums}
+.spec span{display:block;margin-top:6px;font-size:var(--fs-14);color:var(--muted);line-height:1.5}
+/* ───── 章节骨架：左标签 · 右内容 ───── */
+.sec{padding:var(--s-24) 0}
+.sec.line{border-top:1px solid var(--border);padding-top:var(--s-12)}
+.sec-grid{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,9fr);gap:var(--s-6) var(--s-12)}
+.sec-label .mono{display:block;margin-bottom:var(--s-3)}
+.sec-label h2{font-size:var(--fs-28);line-height:1.3;letter-spacing:-.015em;font-weight:600}
+.sec-label p{margin-top:var(--s-3);font-size:var(--fs-14);color:var(--muted);line-height:1.65}
+.dark.sec{border-top:1px solid var(--dark-border);border-bottom:1px solid var(--dark-border)}
+.dark.sec .sec-label p{color:var(--dark-muted)}
+/* ───── 01 体积 ───── */
+.why{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--s-6);align-items:start}
+.why>article{padding-top:var(--s-3);border-top:1px solid var(--border)}
+.why .mono{display:block;margin-bottom:var(--s-3)}
+.why h3{font-size:var(--fs-22);line-height:1.35;letter-spacing:-.01em;font-weight:600;margin-bottom:var(--s-2)}
+.why p{font-size:var(--fs-16);color:var(--ink-soft);line-height:1.7}
+.manifest{margin-top:var(--s-8);background:var(--dark);color:var(--dark-ink);border-radius:var(--r-m);border:1px solid var(--dark-border-strong);overflow:hidden}
+.manifest-head{display:flex;justify-content:space-between;gap:var(--s-3);padding:10px 16px;border-bottom:1px solid var(--dark-border)}
+.manifest dl{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:1px;background:var(--dark-border)}
+.manifest dl>div{background:var(--dark-surface);padding:var(--s-3) var(--s-4)}
+.manifest dt{font-family:var(--font-mono);font-size:var(--fs-14);font-weight:500;color:var(--dark-ink)}
+.manifest dd{margin-top:2px;font-size:var(--fs-14);color:var(--dark-muted);line-height:1.5}
+.manifest .zero dd{color:var(--accent);font-size:var(--fs-28);font-weight:600;line-height:1.1;letter-spacing:-.01em;font-variant-numeric:tabular-nums}
+/* ───── 02 工作方式 ───── */
+.pipe{display:grid;grid-template-columns:minmax(0,3fr) 28px minmax(0,6fr) 28px minmax(0,3fr);gap:var(--s-2);align-items:center}
+.node{border:1px solid var(--border);border-radius:var(--r-m);padding:var(--s-4);background:var(--surface);display:flex;flex-direction:column;gap:6px}
+.node .mono{display:block}
+.node h3{font-size:var(--fs-16);font-weight:600;line-height:1.5}
+.node p{font-size:var(--fs-14);color:var(--muted);line-height:1.6}
+.node code{color:var(--ink-soft)}
+.arrow{display:grid;place-items:center;color:var(--border-strong)}
+.node-core{background:var(--dark);color:var(--dark-ink);border-color:var(--dark-border-strong)}
+.node-core .mono{color:var(--dark-muted)}
+.node-core ol{list-style:none;display:flex;flex-direction:column;gap:1px;background:var(--dark-border);margin-top:var(--s-2);border-radius:var(--r-s);overflow:hidden}
+.node-core li{background:var(--dark-surface);padding:10px 12px;display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px var(--s-3)}
+.node-core li b{grid-column:2;font-weight:600;font-size:var(--fs-16);line-height:1.3}
+.node-core li .mono{grid-row:span 2;padding-top:3px}
+.node-core li p{grid-column:2;color:var(--dark-muted)}
+.model{margin-top:var(--s-8);padding-top:var(--s-4);border-top:1px solid var(--border);font-size:var(--fs-16);color:var(--ink-soft);line-height:1.7;max-width:40em}
+.model b{color:var(--ink);font-weight:600}
+/* ───── 03 通道 ───── */
+.chan{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--border);border:1px solid var(--border)}
+.chan li{background:var(--bg);padding:var(--s-4);display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px var(--s-3)}
+.chan .n{grid-row:span 2;font-family:var(--font-mono);font-size:var(--fs-12);letter-spacing:.02em;color:var(--muted);padding-top:3px;font-variant-numeric:tabular-nums}
+.chan b{font-weight:600;font-size:var(--fs-16);line-height:1.45}
+.chan span{font-size:var(--fs-14);color:var(--muted);line-height:1.5}
+.chan .note{grid-column:span 3;display:block;background:var(--surface);color:var(--ink-soft);font-size:var(--fs-14);line-height:1.6}
+/* ───── 04 分寸 ───── */
+.rules{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s-6) var(--s-12)}
+.rules>div{padding-top:var(--s-3);border-top:1px solid var(--border)}
+.rules dt{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px var(--s-2);font-weight:600;font-size:var(--fs-16);line-height:1.4}
+.rules dt code{font-family:var(--font-mono);font-size:var(--fs-12);letter-spacing:.02em;color:var(--muted);font-weight:400}
+.rules dd{margin-top:4px;font-size:var(--fs-14);color:var(--ink-soft);line-height:1.65}
+.notice{margin-top:var(--s-8);border:1px solid var(--border-strong);border-radius:var(--r-m);padding:var(--s-4) var(--s-4) var(--s-4) var(--s-4)}
+.notice h3{font-size:var(--fs-16);font-weight:600;margin-bottom:var(--s-2)}
+.notice ol{list-style:decimal;padding-left:1.3em;font-size:var(--fs-14);color:var(--ink-soft);line-height:1.65}
+.notice li+li{margin-top:4px}
+/* ───── 05 界面 ───── */
+.theme-stage{position:relative;aspect-ratio:1440/900;border-radius:var(--r-m);overflow:hidden;border:1px solid var(--dark-border-strong);background:var(--dark-surface)}
+.theme-stage img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:top left}
+.theme-foot{margin-top:var(--s-4);font-size:var(--fs-14);color:var(--dark-muted);line-height:1.65}
+.theme-foot code{font-family:var(--font-mono);color:var(--dark-ink)}
+/* ───── 06 边界 ───── */
+.guard{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s-3) var(--s-12)}
+.guard li{display:grid;grid-template-columns:20px minmax(0,1fr);gap:var(--s-2);padding:var(--s-3) 0;border-top:1px solid var(--border);font-size:var(--fs-16);color:var(--ink-soft);line-height:1.65}
+.guard .ic{margin-top:5px;color:var(--accent-ink)}
+.guard b{color:var(--ink);font-weight:600}
+.guard code{font-family:var(--font-mono);font-size:var(--fs-14);color:var(--ink)}
+/* ───── 07 上手 ───── */
+.steps{display:flex;flex-direction:column;gap:var(--s-8)}
+.step{display:grid;grid-template-columns:40px minmax(0,1fr);gap:var(--s-4)}
+.step>.mono{padding-top:4px}
+.step h3{font-size:var(--fs-22);line-height:1.3;letter-spacing:-.01em;font-weight:600;margin-bottom:var(--s-2)}
+.step>p{font-size:var(--fs-16);color:var(--ink-soft);line-height:1.7;max-width:44em}
+.step>p code,.step li code{font-family:var(--font-mono);font-size:var(--fs-14);background:var(--surface-alt);padding:1px 6px;border-radius:var(--r-s)}
+.code{margin-top:var(--s-4);background:var(--dark-code);color:var(--code-ink);border-radius:var(--r-m);border:1px solid var(--dark-border)}
+.code-bar{display:flex;align-items:center;justify-content:space-between;gap:var(--s-2);padding:6px 8px 6px 6px;border-bottom:1px solid var(--dark-border)}
+.code-tabs{display:flex;gap:2px;flex-wrap:wrap}
+.code-tab,.copy{padding:7px 10px;border-radius:var(--r-s);font-size:var(--fs-14);font-weight:500;letter-spacing:.02em;color:var(--dark-muted);transition:background-color var(--t-fast) var(--ease),color var(--t-fast) var(--ease)}
+.code-tab:hover,.copy:hover{background:var(--dark-alt);color:var(--dark-ink)}
+.code-tab[aria-selected="true"]{background:var(--dark-alt);color:var(--dark-ink)}
+.copy{display:inline-flex;align-items:center;gap:6px;flex:none;min-height:32px}
+.copy.done{color:var(--accent)}
+.code pre{margin:0;padding:var(--s-4);overflow:auto;font-family:var(--font-mono);font-size:var(--fs-14);line-height:1.65;tab-size:2}
+.code .mono{color:var(--dark-muted)}
+.code .c{color:var(--code-muted)}
+.code .s{color:var(--code-str)}
+.code .k{color:var(--code-k)}
+.code-pane[hidden]{display:none}
+.install-note{margin-top:var(--s-3);font-size:var(--fs-14);color:var(--muted);line-height:1.65}
+.install-note a{text-decoration:underline;text-underline-offset:3px}
+.env{margin-top:var(--s-4);width:100%;border-collapse:collapse;font-size:var(--fs-14)}
+.env caption{text-align:left;padding:var(--s-2) 0;color:var(--muted)}
+.env th,.env td{text-align:left;padding:8px 12px 8px 0;border-top:1px solid var(--border);vertical-align:top;line-height:1.5}
+.env th{font-weight:600;white-space:nowrap}
+.env td{color:var(--ink-soft)}
+.env th code{font-family:var(--font-mono);font-size:var(--fs-14)}
+/* ───── 收尾 CTA ───── */
+.closing{position:relative;overflow:hidden;border-top:1px solid var(--dark-border)}
+.closing .wrap{position:relative;padding-top:var(--s-24);padding-bottom:var(--s-24);display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:var(--s-8);align-items:center}
+.closing h2{font-size:clamp(32px,3.6vw,var(--fs-40));line-height:1.2;letter-spacing:-.02em;font-weight:600;max-width:14em}
+.closing p{margin-top:var(--s-3);color:var(--dark-muted);font-size:var(--fs-18);line-height:1.7}
+.closing .hero-actions{margin-top:var(--s-8)}
+.closing-bird{justify-self:end;color:var(--dark-border-strong)}
+.closing-bird .ic{width:min(300px,26vw);height:min(300px,26vw);stroke-width:.9}
+/* ───── 页脚 ───── */
+.footer{padding:var(--s-8) 0;color:var(--muted);font-size:var(--fs-14)}
+.footer .wrap{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--s-3) var(--s-6)}
+.footer ul{display:flex;flex-wrap:wrap;gap:var(--s-2) var(--s-6)}
+.footer a{text-decoration:none;color:var(--muted)}
+.footer a:hover{color:var(--ink);text-decoration:underline}
+/* ───── 响应式 ───── */
+@media (max-width:1024px){
+  .hero-grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:var(--s-8)}
+  .spec-grid{grid-template-columns:repeat(6,minmax(0,1fr))}
+  .spec-grid>div{grid-column:span 2}
+  .spec-grid>div:nth-child(4),.spec-grid>div:nth-child(5){grid-column:span 3}
+  .why{grid-template-columns:1fr}
+  .chan{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .chan .note{grid-column:span 3}
+  .closing .wrap{grid-template-columns:1fr}
+  .closing-bird{display:none}
+}
+@media (max-width:900px){
+  .hero{padding-top:var(--s-12)}
+  .hero-grid,.sec-grid,.why,.rules,.guard{grid-template-columns:1fr}
+  .why p{max-width:44em}
+  .manifest dl{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .manifest dl>div:last-child{grid-column:span 2}
+  .pipe{grid-template-columns:minmax(0,3fr) 28px minmax(0,6fr);gap:var(--s-2)}
+  .pipe .arrow-b{grid-column:3;grid-row:2}
+  .pipe .arrow-b .ic{transform:rotate(90deg)}
+  .pipe .node:last-child{grid-column:1/-1;grid-row:3}
+  .rules{gap:var(--s-4)}
+}
+@media (max-width:720px){
+  .wrap{padding:0 var(--s-4)}
+  .topbar .wrap{gap:var(--s-2)}
+  .ver{display:none}
+  .brand em{display:none}
+  .nav{margin-left:0}
+  .nav a{padding:8px 8px}
+  .gh{padding:8px 10px}
+  .gh .gh-label{display:none}
+  .hero h1{margin-top:var(--s-3)}
+  .pipe{grid-template-columns:1fr}
+  .pipe .arrow,.pipe .arrow-b{grid-column:1;grid-row:auto}
+  .pipe .arrow .ic,.pipe .arrow-b .ic{transform:rotate(90deg)}
+  .pipe .node:last-child{grid-column:1;grid-row:auto}
+  .spec-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .spec-grid>div,.spec-grid>div:nth-child(4),.spec-grid>div:nth-child(5){grid-column:auto}
+  .spec-grid>div:last-child{grid-column:1/-1}
+  .spec-grid>div{padding:var(--s-4) var(--s-3)}
+  .manifest dl{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .sec{padding:var(--s-16) 0}
+  .chan{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .chan .note{grid-column:span 1;display:block}
+  .panel-foot{grid-template-columns:1fr}
+  .panel-head{flex-direction:column;gap:2px}
+  .nav{-webkit-mask-image:linear-gradient(90deg,#000 88%,transparent);mask-image:linear-gradient(90deg,#000 88%,transparent)}
+  .step{grid-template-columns:minmax(0,1fr)}
+  .step>.mono{padding-top:0}
+  .env thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+  .env tr{display:block;padding:var(--s-2) 0;border-top:1px solid var(--border)}
+  .env th,.env td{display:block;border:0;padding:0;text-align:left;white-space:normal}
+  .env td::before{content:attr(data-label) "：";color:var(--muted)}
+  .closing .wrap{padding-top:var(--s-16);padding-bottom:var(--s-16)}
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{transition-duration:.01ms!important;animation:none!important}
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">跳到正文</a>
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+  <symbol id="i-bird" viewBox="0 0 24 24"><path d="M21 5l-5.5 3.5L11 5 6.5 9.5 3 8l2 5.5 3 2.5L4.5 20l6-3.5L15 15l3.5-5L21 5z"/><circle cx="15.5" cy="9.5" r=".8" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></symbol>
+  <symbol id="i-ext" viewBox="0 0 24 24"><path d="M14 4h6v6"/><path d="M20 4L10 14"/><path d="M18 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h6"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></symbol>
+  <symbol id="i-dl" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></symbol>
+  <symbol id="i-github" viewBox="0 0 24 24"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></symbol>
+</svg>
+<header class="topbar">
+  <div class="wrap">
+    <a class="brand" href="#top" aria-label="蜂鸟 Hummingbird，回到页首">
+      <span class="brand-mark"><svg class="ic" aria-hidden="true"><use href="#i-bird"/></svg></span>
+      蜂鸟 <em>Hummingbird</em>
+    </a>
+    <nav class="nav" aria-label="页面导航">
+      <a href="#size">体积</a>
+      <a href="#how">工作方式</a>
+      <a href="#channels">渠道</a>
+      <a href="#quiet">分寸</a>
+      <a href="#themes">界面</a>
+      <a href="#start">上手</a>
+    </nav>
+    <div class="top-right">
+      <a class="ver num" href="https://github.com/canyuda/hummingbird/releases/latest" target="_blank" rel="noopener" style="text-decoration:none">Releases ↗</a>
+      <a class="gh" href="https://github.com/canyuda/hummingbird" target="_blank" rel="noopener">
+        <svg class="ic fill" aria-hidden="true" style="width:18px;height:18px"><use href="#i-github"/></svg>
+        <span class="gh-label">GitHub</span>
+        <span class="visually-hidden">（在新标签页打开）</span>
+      </a>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+  <!-- ───── Hero ───── -->
+  <section class="hero" id="top" data-od-id="hero" aria-labelledby="hero-title">
+    <div class="wrap hero-grid">
+      <div>
+        <p class="mono">自托管消息推送网关 · 单二进制 · MIT 开源</p>
+        <h1 id="hero-title">常驻 7.5 MB，<br>送到 13 个渠道。</h1>
+        <p class="lede">蜂鸟是一个 4.4 MB 的自托管消息推送网关：纯同步 Rust 栈，常驻内存 7–10 MB，开发板、NAS、旧电脑、最低配 VPS 都能稳跑（以树莓派 3B+ 为首个实测样机）。脚本、cron、监控系统只管调一个 HTTP 接口——模板渲染、去重降噪、主备降级、失败重试、失联告警，都交给它。</p>
+        <div class="hero-actions">
+          <a class="btn btn-ink" href="https://github.com/canyuda/hummingbird/releases/latest"><svg class="ic" aria-hidden="true"><use href="#i-dl"/></svg>下载最新版</a>
+          <a class="btn btn-ghost" href="https://github.com/canyuda/hummingbird" target="_blank" rel="noopener"><svg class="ic" aria-hidden="true"><use href="#i-ext"/></svg>GitHub 仓库</a>
+        </div>
+        <p class="hero-note">三种安装方式见下方 <a href="#start" style="text-decoration:underline;text-underline-offset:3px">07 / 上手</a>：安装脚本（自动识别架构）/ 源码构建 / Docker Compose。预编译包与 Docker 镜像的平台以 <a href="https://github.com/canyuda/hummingbird/releases/latest" target="_blank" rel="noopener" style="text-decoration:underline;text-underline-offset:3px">Releases 页</a>实际资产为准。</p>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><span>1 GB RAM · 树莓派 3B+ 样机</span><span>MEM · 常态空闲 RSS</span></div>
+        <div class="panel-body">
+          <div class="readout">
+            <div><b>7.5 MB</b><small>macOS arm64 基线实测；Windows x64 实测 7–10 MB</small></div>
+            <div class="gauge-wrap">
+              <div class="gauge" aria-hidden="true"><i></i></div>
+              <div class="gauge-cap"><span>预算 &lt; 16 MB</span><span>47%</span></div>
+            </div>
+          </div>
+          <div class="legend"><span class="on"><i></i>蜂鸟 7.5 MB</span><span><i></i>其余 1016.5 MB</span></div>
+          <div class="mem" data-mem>
+            <span class="visually-hidden">1024 个格子代表树莓派 3B+ 的 1 GB 内存，每格 1 MB；左上角亮起的 7 格半是蜂鸟的常态空闲内存。</span>
+            <span class="leader" aria-hidden="true"></span>
+            <p class="mem-fallback" aria-hidden="true">1024 格中亮起 7 格半</p>
+          </div>
+          <div class="axis" aria-hidden="true"><span>0</span><span style="left:25%">256</span><span style="left:50%">512</span><span style="left:75%">768</span><span>1024 MB</span></div>
+        </div>
+        <div class="panel-foot">
+          <div><span>二进制</span><b>4.42 MB</b></div>
+          <div><span>定时线程 / async 运行时</span><b>1 / 0</b></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───── 规格带 ───── -->
+  <section class="spec" data-od-id="spec-strip" aria-label="关键规格">
+    <div class="wrap">
+      <div class="spec-grid">
+        <div><b>4.42 MB</b><span>单二进制，内嵌 Web 管理台，零外链 CDN</span></div>
+        <div><b>7.5 MB</b><span>常态空闲 RSS，macOS arm64 基线</span></div>
+        <div><b>13</b><span>个渠道，从钉钉、企微、飞书到 Telegram 与 SMTP</span></div>
+        <div><b>1 / 0</b><span>条定时线程 / 个 async 运行时</span></div>
+        <div><b>106/106</b><span>单元测试通过，0 警告</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───── 01 体积 ───── -->
+  <section class="sec" id="size" data-od-id="size" aria-labelledby="size-title">
+    <div class="wrap sec-grid">
+      <div class="sec-label">
+        <span class="mono">01 / 体积</span>
+        <h2 id="size-title">不是裁出来的小，<br>是选出来的小。</h2>
+        <p>新增依赖必须对照内存预算论证；release 构建已是 <code>opt-level = "z"</code> 加 fat LTO。</p>
+      </div>
+      <div>
+      <div class="why">
+        <article>
+          <span class="mono">01 · 同步栈</span>
+          <h3>没有 async 运行时，也没有连接池</h3>
+          <p>tiny_http 收请求，ureq 发出去，rusqlite 读写一条 SQLite 连接（一条连接加一把锁），minijinja 渲染模板，同步 lettre 发邮件。整个进程只有一条 Condvar 定时线程，负责日志清理和到点的异步重试。</p>
+        </article>
+        <article>
+          <span class="mono">02 · 单文件</span>
+          <h3>一个文件就是全部部署</h3>
+          <p>4.42 MB 里装着 Vue 3 管理台和 4 款 SIL OFL 本地字体，零外链 CDN。scp 一个文件就能跑；升级是一条 curl，旧版自动备份，数据不动。</p>
+        </article>
+        <article>
+          <span class="mono">03 · 小设备</span>
+          <h3>为小内存设备设计</h3>
+          <p>开发板、NAS、旧电脑、最低配 VPS 都算，树莓派 3B+（1 GB）为首个实测样机。SQLite 单文件存储；<code>runtime.rss_bytes</code> 遥测全平台零新依赖；<code>VACUUM INTO</code> 流式导出一致性快照，不停机热备份；配置 JSON 一键导入导出，跨机迁移。</p>
+        </article>
+      </div>
+      <div class="manifest dark" role="group" aria-label="进程清单：蜂鸟运行时的全部组件">
+        <div class="manifest-head"><span class="mono">进程清单</span><span class="mono">01 同步栈的全部家当</span></div>
+        <dl>
+          <div><dt>tiny_http</dt><dd>HTTP 服务</dd></div>
+          <div><dt>ureq</dt><dd>出站 HTTP · 代理</dd></div>
+          <div><dt>rusqlite</dt><dd>SQLite 单连接 + Mutex</dd></div>
+          <div><dt>minijinja</dt><dd>Jinja2 模板</dd></div>
+          <div><dt>lettre</dt><dd>SMTP · rustls</dd></div>
+          <div class="zero"><dt>async 运行时</dt><dd>0</dd></div>
+          <div class="zero"><dt>定时线程</dt><dd>1</dd></div>
+        </dl>
+      </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───── 02 工作方式 ───── -->
+  <section class="sec line" id="how" data-od-id="how" aria-labelledby="how-title">
+    <div class="wrap sec-grid">
+      <div class="sec-label">
+        <span class="mono">02 / 工作方式</span>
+        <h2 id="how-title">你只管发，<br>剩下的它管。</h2>
+        <p>调用方带上任务 token，只传模板和变量。发到哪里、发几遍、什么时候不发，都由管理台里的任务决定。</p>
+      </div>
+      <div>
+        <div class="pipe">
+          <div class="node">
+            <span class="mono">调用方</span>
+            <h3>脚本 · cron · Alertmanager · Grafana</h3>
+            <p>POST JSON、一行 GET，或把监控系统的原始告警直接丢过来。</p>
+          </div>
+          <div class="arrow arrow-a" aria-hidden="true"><svg class="ic"><use href="#i-arrow"/></svg></div>
+          <div class="node node-core">
+            <span class="mono">蜂鸟 · 一次推送经过的三道门</span>
+            <ol>
+              <li><span class="mono">1</span><b>模板渲染</b><p>minijinja，text 或 markdown；缺失键按空串处理。</p></li>
+              <li><span class="mono">2</span><b>降噪</b><p>去重冷却、静默时段、全局维护模式、渠道限频（超额入队延迟投递）。</p></li>
+              <li><span class="mono">3</span><b>路由</b><p>主渠道组全部终态失败，才依次走备用渠道；失败按任务的重试策略处理。</p></li>
+            </ol>
+          </div>
+          <div class="arrow arrow-b" aria-hidden="true"><svg class="ic"><use href="#i-arrow"/></svg></div>
+          <div class="node">
+            <span class="mono">出站</span>
+            <h3>13 个渠道</h3>
+            <p>每个渠道独立的代理、超时与限频；原生富文本，纯文本渠道自动降级。</p>
+          </div>
+        </div>
+        <p class="model"><b>任务 = token + 若干「模板 → 主/备渠道组」绑定。</b>调用方只能触发已绑定的模板，不能指定渠道——token 泄露，爆炸半径也只有一个任务。token 只以 SHA-256 哈希落库。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───── 03 通道 ───── -->
+  <section class="sec line" id="channels" data-od-id="channels" aria-labelledby="channels-title">
+    <div class="wrap sec-grid">
+      <div class="sec-label">
+        <span class="mono">03 / 通道</span>
+        <h2 id="channels-title">13 个渠道，<br>一套模板。</h2>
+        <p>模板分 text 与 markdown。原生支持富文本的渠道走各自的协议，纯文本渠道自动降级成可读文本。</p>
+      </div>
+      <ul class="chan">
+        <li><span class="n num">01</span><b>钉钉机器人</b><span>原生 Markdown；可选 HMAC-SHA256 加签</span></li>
+        <li><span class="n num">02</span><b>企微机器人</b><span>原生 Markdown</span></li>
+        <li><span class="n num">03</span><b>企微应用</b><span>自建应用直达微信；access_token 内存缓存</span></li>
+        <li><span class="n num">04</span><b>飞书机器人</b><span>Markdown 走交互卡片；可选签名</span></li>
+        <li><span class="n num">05</span><b>Telegram</b><span>Markdown；可选话题 ID；可走代理</span></li>
+        <li><span class="n num">06</span><b>Bark</b><span>iOS 推送；group / sound / level / icon / url</span></li>
+        <li><span class="n num">07</span><b>ntfy</b><span>markdown 模式；优先级、标签、Bearer token</span></li>
+        <li><span class="n num">08</span><b>Webhook</b><span>自定义 headers；HMAC 签名 <code>X-Hummingbird-Signature</code></span></li>
+        <li><span class="n num">09</span><b>Discord</b><span>原生 Markdown；204 视为成功</span></li>
+        <li><span class="n num">10</span><b>Slack</b><span>Incoming Webhook</span></li>
+        <li><span class="n num">11</span><b>PushPlus</b><span>markdown 模板；可选群组编码</span></li>
+        <li><span class="n num">12</span><b>ServerChan</b><span>desp 原生 Markdown</span></li>
+        <li><span class="n num">13</span><b>SMTP 邮件</b><span>纯同步 lettre + rustls；Markdown 转安全 HTML</span></li>
+        <li class="note">每个渠道可独立配置 HTTP / SOCKS 代理与 <code>rate_limit_per_min</code> 令牌桶限频（超额自动入队延迟投递）；被任务引用的渠道拒绝删除（409）。</li>
+      </ul>
+    </div>
+  </section>
+  <!-- ───── 04 分寸 ───── -->
+  <section class="sec line" id="quiet" data-od-id="quiet" aria-labelledby="quiet-title">
+    <div class="wrap sec-grid">
+      <div class="sec-label">
+        <span class="mono">04 / 分寸</span>
+        <h2 id="quiet-title">该响的响，<br>不该响的静。</h2>
+        <p>告警网关的价值一半在送达，另一半在闭嘴。这些规则都挂在任务上，管理台里随时改。</p>
+      </div>
+      <div>
+        <dl class="rules">
+          <div><dt>去重冷却 <code>dedup_key · cooldown_secs</code></dt><dd>冷却窗口内，标识或内容相同的重复消息只推第一条。</dd></div>
+          <div><dt>静默时段 <code>quiet_hours</code></dt><dd>支持跨午夜；窗口内直接丢弃或延后投递，丢弃不消耗去重冷却。</dd></div>
+          <div><dt>主备降级 <code>fallback_channel_ids</code></dt><dd>绑定级配置，全部主渠道终态失败后才依次触发备用渠道。</dd></div>
+          <div><dt>失败重试 <code>0–10 次 · 指数退避</code></dt><dd>退避基数默认 1000 ms，按 1s / 2s / 4s 递增；同步或异步两种方式，随时改。</dd></div>
+          <div><dt>异步队列</dt><dd>首发失败立即入队，由唯一一条定时线程按 <code>next_retry_at</code> 准时驱动；retry 条目滞留 1 小时、deferred 条目 24 小时过期。</dd></div>
+          <div><dt>失联告警 <code>GET/POST /hb/&lt;token&gt;</code></dt><dd>与业务任务彻底解耦，直选主/备渠道；超时只发一次 down，再次上报触发 recovered。</dd></div>
+          <div><dt>维护模式 <code>off · drop · defer</code></dt><dd>全局开关，可设 <code>maintenance_until</code>，到点自动唤醒延后的队列；期间冻结既有队列条目，不发也不误删。</dd></div>
+          <div><dt>可观测与备份</dt><dd>推送日志保存完整正文，可检索、可一键重发；<code>/metrics</code> 输出 Prometheus 指标；在线热备份与配置 JSON 导入导出。</dd></div>
+        </dl>
+        <div class="notice">
+          <h3>两点语义须知</h3>
+          <ol>
+            <li><b>at-least-once：</b>超时但对方实际已收到时，重试会产生重复消息——告警场景通常可接受。</li>
+            <li>渠道限速、配置错误这类<b>确定性失败</b>，重试后仍会如实失败返回。重试不掩盖真实错误。</li>
+          </ol>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───── 05 界面 ───── -->
+  <section class="sec dark" id="themes" data-od-id="themes" aria-labelledby="themes-title">
+    <div class="wrap sec-grid">
+      <div class="sec-label">
+        <span class="mono">05 / 界面</span>
+        <h2 id="themes-title">配渠道、写模板、<br>建任务，都在这里。</h2>
+        <p>渠道、模板、任务、失联告警、日志和队列都在同一个管理台里，内嵌在二进制中，打开浏览器就能配。</p>
+      </div>
+      <div>
+        <div class="theme-stage">
+          <img src="assets/theme-studio.png" loading="lazy" width="1440" height="900" alt="管理台概览页：左侧导航栏，主区排着今日推送、成功、失败等八个统计卡，下方是近 7 天推送量柱状图与渠道分布环形图">
+        </div>
+        <p class="theme-foot">管理台概览页（截图为 v0.3.2）。渠道 secret 在接口响应中脱敏，管理接口受会话与 CSRF 守卫保护。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───── 06 边界 ───── -->
+  <section class="sec" id="guard" data-od-id="guard" aria-labelledby="guard-title">
+    <div class="wrap sec-grid">
+      <div class="sec-label">
+        <span class="mono">06 / 边界</span>
+        <h2 id="guard-title">调用方能碰的，<br>只有一个任务。</h2>
+        <p>自托管的第一要务是别成为内网的突破口。入站、出站、管理面，各守各的门。</p>
+      </div>
+      <ul class="guard">
+        <li><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><div><b>任务 token 只存 SHA-256 哈希。</b>调用方只能传模板和变量，不能指定渠道。</div></li>
+        <li><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><div><b>渠道 secret 在接口响应中脱敏；</b>飞书 webhook 末段令牌同样脱敏。</div></li>
+        <li><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><div><b>argon2id 口令哈希（m=8MiB）</b>+ session cookie；防爆破按 IP 与账号双维度锁定。</div></li>
+        <li><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><div><b>管理 API 受会话守卫；</b>写操作强制要求 <code>X-Requested-With</code> 头，缺失返回 403。</div></li>
+        <li><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><div><b>Webhook 出站 HMAC-SHA256 签名：</b><code>X-Hummingbird-Signature: sha256=&lt;hex&gt;</code>，接收方可以验真。</div></li>
+        <li><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><div><b>接入层上限：</b>请求体超 2 MB 返回 413，非法 JSON 返回 400，并发达 <code>HB_MAX_CONCURRENCY</code> 快返 503。</div></li>
+        <li><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><div><b>活跃会话可见、可远程注销；</b>收到 SIGINT / SIGTERM 后停止接收新连接，等在途投递收口再退出。</div></li>
+        <li><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><div><b>模板引擎禁用文件加载器；</b>SMTP 的 Markdown 先完整转义再映射排版，只输出安全 HTML。</div></li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- ───── 07 上手 ───── -->
+  <section class="sec line" id="start" data-od-id="start" aria-labelledby="start-title">
+    <div class="wrap sec-grid">
+      <div class="sec-label">
+        <span class="mono">07 / 上手</span>
+        <h2 id="start-title">三步，<br>跑起来。</h2>
+        <p>安装脚本、源码构建、Docker Compose 三种方式任选。环境变量只有五个，全都有默认值。</p>
+      </div>
+      <div class="steps">
+        <div class="step">
+          <span class="mono num">01</span>
+          <div>
+            <h3>放到设备上，运行</h3>
+            <p>三种方式任选：安装脚本会自动识别架构（x86_64 / arm64 / armv7）、下载并 sha256 校验、把旧版备份为 <code>hummingbird.bak</code> 后替换重启，数据不动。首次启动会在 stdout 打印 admin 初始密码（仅一次），打开 <code>http://&lt;host&gt;:8080</code> 登录后强制改密。</p>
+            <div class="code">
+              <div class="code-bar">
+                <div class="code-tabs" role="tablist" aria-label="安装方式">
+                  <button class="code-tab" type="button" role="tab" id="ct-inst-script" aria-selected="true" aria-controls="p-inst-script">安装脚本</button>
+                  <button class="code-tab" type="button" role="tab" id="ct-inst-src" aria-selected="false" aria-controls="p-inst-src" tabindex="-1">源码构建</button>
+                  <button class="code-tab" type="button" role="tab" id="ct-inst-docker" aria-selected="false" aria-controls="p-inst-docker" tabindex="-1">Docker Compose</button>
+                </div>
+                <button class="copy" type="button" data-copy><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">复制</span></button>
+              </div>
+              <div class="code-pane" id="p-inst-script" role="tabpanel" aria-labelledby="ct-inst-script">
+<pre><span class="c"># Linux 一键安装或升级（amd64 / arm64 / armv7）：下载最新 Release 包并校验</span>
+curl -fsSL https://raw.githubusercontent.com/canyuda/hummingbird/main/scripts/upgrade.sh | sudo bash</pre>
+              </div>
+              <div class="code-pane" id="p-inst-src" role="tabpanel" aria-labelledby="ct-inst-src" hidden>
+<pre><span class="c"># 仓库已带前端构建产物，直接编译后端即可（无需 Node）</span>
+cargo build --release <span class="k">&amp;&amp;</span> ./target/release/hummingbird</pre>
+              </div>
+              <div class="code-pane" id="p-inst-docker" role="tabpanel" aria-labelledby="ct-inst-docker" hidden>
+<pre><span class="c"># 在仓库根目录执行；默认数据持久化到仓库根 data/hummingbird.db</span>
+docker compose -f docker/docker-compose.yml up -d
+
+<span class="c"># 查看首次生成的 admin 初始密码（仅打印一次）</span>
+docker compose -f docker/docker-compose.yml logs hummingbird</pre>
+              </div>
+            </div>
+            <p class="install-note">Docker 提供 linux/amd64、linux/arm64、linux/arm/v7 三架构预编译镜像（Docker Hub 与 GHCR 均可拉取）；也可取消 <code>docker/docker-compose.yml</code> 中 <code>build:</code> 三行注释后用 <code>--build</code> 本地构建。其他平台的预编译包以 Releases 页实际资产为准。</p>
+            <table class="env">
+              <caption>全部环境变量</caption>
+              <thead><tr><th scope="col">变量</th><th scope="col">默认</th><th scope="col">作用</th></tr></thead>
+              <tbody>
+                <tr><th scope="row"><code>HB_PORT</code></th><td data-label="默认">8080</td><td data-label="作用">HTTP 监听端口（0.0.0.0）</td></tr>
+                <tr><th scope="row"><code>HB_DB_PATH</code></th><td data-label="默认">./hummingbird.db</td><td data-label="作用">SQLite 数据库文件路径</td></tr>
+                <tr><th scope="row"><code>HB_METRICS_TOKEN</code></th><td data-label="默认">空（公开只读）</td><td data-label="作用">非空时 <code>/metrics</code> 校验 Bearer token</td></tr>
+                <tr><th scope="row"><code>HB_TRUST_PROXY</code></th><td data-label="默认">false</td><td data-label="作用">解析 X-Real-IP / X-Forwarded-For 首段，用于防爆破 IP 计数</td></tr>
+                <tr><th scope="row"><code>HB_MAX_CONCURRENCY</code></th><td data-label="默认">64</td><td data-label="作用">在途请求并发上限，达上限快返 503</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="step">
+          <span class="mono num">02</span>
+          <div>
+            <h3>在管理台配三样东西</h3>
+            <p>添加渠道 → 编写模板（Jinja2 语法，text 或 markdown，带三套告警预设与免保存预览）→ 创建任务，把模板绑到主/备渠道组，拿到任务 token。去重冷却、静默时段、重试策略都挂在任务上，随时改。</p>
+          </div>
+        </div>
+        <div class="step">
+          <span class="mono num">03</span>
+          <div>
+            <h3>发一条</h3>
+            <p>调用方只传模板和变量。单发省略 <code>variables</code> 时，原始 JSON body 直接作为模板上下文——Alertmanager、Grafana 的告警原样丢进来即可。</p>
+            <div class="code">
+              <div class="code-bar">
+                <div class="code-tabs" role="tablist" aria-label="推送调用示例">
+                  <button class="code-tab" type="button" role="tab" id="ct-post" aria-selected="true" aria-controls="p-post">单发 JSON</button>
+                  <button class="code-tab" type="button" role="tab" id="ct-get" aria-selected="false" aria-controls="p-get" tabindex="-1">一行流 GET</button>
+                  <button class="code-tab" type="button" role="tab" id="ct-am" aria-selected="false" aria-controls="p-am" tabindex="-1">Alertmanager 直连</button>
+                  <button class="code-tab" type="button" role="tab" id="ct-batch" aria-selected="false" aria-controls="p-batch" tabindex="-1">批量 ≤ 20 条</button>
+                </div>
+                <button class="copy" type="button" data-copy><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">复制</span></button>
+              </div>
+              <div class="code-pane" id="p-post" role="tabpanel" aria-labelledby="ct-post">
+<pre>curl -X POST http://&lt;host&gt;:8080/api/push \
+  -H <span class="s">"Authorization: Bearer &lt;任务token&gt;"</span> \
+  -H <span class="s">"Content-Type: application/json"</span> \
+  -d <span class="s">'{"template": "巡检", "variables": {"host": "pi", "status": "ok"}}'</span></pre>
+              </div>
+              <div class="code-pane" id="p-get" role="tabpanel" aria-labelledby="ct-get" hidden>
+<pre><span class="c"># 适合 cron 与脚本，一行搞定</span>
+curl <span class="s">"http://&lt;host&gt;:8080/push/&lt;任务token&gt;?template=巡检&amp;host=pi&amp;status=ok"</span></pre>
+              </div>
+              <div class="code-pane" id="p-am" role="tabpanel" aria-labelledby="ct-am" hidden>
+<pre><span class="c"># 监控系统直连原始 JSON，免 Bearer 头；query 的 template / dedup_key 优先覆盖 body</span>
+curl -X POST <span class="s">"http://&lt;host&gt;:8080/push/&lt;任务token&gt;?template=告警&amp;dedup_key=disk-1"</span> \
+  -H <span class="s">"Content-Type: application/json"</span> \
+  -d <span class="s">'{"status": "firing", "alerts": [{"labels": {"instance": "pi"}}]}'</span></pre>
+              </div>
+              <div class="code-pane" id="p-batch" role="tabpanel" aria-labelledby="ct-batch" hidden>
+<pre>curl -X POST http://&lt;host&gt;:8080/api/push \
+  -H <span class="s">"Authorization: Bearer &lt;任务token&gt;"</span> \
+  -H <span class="s">"Content-Type: application/json"</span> \
+  -d <span class="s">'{"messages": [
+        {"template": "巡检", "variables": {"host": "pi"}},
+        {"template": "告警", "variables": {"host": "db", "level": "high"}}
+      ]}'</span></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- ───── 收尾 CTA ───── -->
+<section class="closing dark" data-od-id="closing" aria-labelledby="closing-title">
+  <div class="wrap">
+    <div>
+      <h2 id="closing-title">scp 一个文件，<br>剩下的交给蜂鸟。</h2>
+      <p>MIT 开源，单二进制，自托管。今天就能跑在你的开发板、NAS、旧电脑或低配 VPS 上。</p>
+      <div class="hero-actions">
+        <a class="btn btn-ink" href="https://github.com/canyuda/hummingbird/releases/latest"><svg class="ic" aria-hidden="true"><use href="#i-dl"/></svg>下载最新版</a>
+        <a class="btn btn-ghost" href="https://github.com/canyuda/hummingbird" target="_blank" rel="noopener"><svg class="ic" aria-hidden="true"><use href="#i-ext"/></svg>GitHub 仓库</a>
+      </div>
+    </div>
+    <div class="closing-bird" aria-hidden="true"><svg class="ic"><use href="#i-bird"/></svg></div>
+  </div>
+</section>
+
+<footer class="footer">
+  <div class="wrap">
+    <p>蜂鸟 Hummingbird · MIT License © 2026 canyuda</p>
+    <ul>
+      <li><a href="https://github.com/canyuda/hummingbird" target="_blank" rel="noopener">GitHub</a></li>
+      <li><a href="https://github.com/canyuda/hummingbird/releases/latest" target="_blank" rel="noopener">Releases</a></li>
+      <li><a href="https://github.com/canyuda/hummingbird/blob/main/docs/自研消息网关设计文档.md" target="_blank" rel="noopener">设计文档</a></li>
+      <li><a href="https://github.com/canyuda/hummingbird/blob/main/docs/自研消息网关部署指南.md" target="_blank" rel="noopener">部署指南</a></li>
+      <li><a href="https://github.com/canyuda/hummingbird/blob/main/README.en.md" target="_blank" rel="noopener">English README</a></li>
+    </ul>
+  </div>
+</footer>
+
+<script>
+(function () {
+  'use strict';
+  var NS = 'http://www.w3.org/2000/svg';
+
+  /* 内存格子图：64×16 = 1024 格，每格 1 MB；左上亮起 7 格半 = 蜂鸟常态空闲 RSS 7.5 MB */
+  document.querySelectorAll('[data-mem]').forEach(function (box) {
+    var COLS = 64, ROWS = 16, P = 10, S = 6.5, LIT = 7.5;
+    var svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 ' + COLS * P + ' ' + ROWS * P);
+    svg.setAttribute('class', 'mem-svg');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    var frag = document.createDocumentFragment();
+    for (var i = 0; i < COLS * ROWS; i++) {
+      var r = document.createElementNS(NS, 'rect');
+      var lit = false, w = S;
+      if (i < Math.floor(LIT)) { lit = true; }
+      else if (i === Math.floor(LIT)) { lit = true; w = (LIT - i) * S; }
+      r.setAttribute('x', ((i % COLS) * P + (P - S) / 2).toFixed(2));
+      r.setAttribute('y', (Math.floor(i / COLS) * P + (P - S) / 2).toFixed(2));
+      r.setAttribute('width', w.toFixed(2));
+      r.setAttribute('height', S);
+      r.setAttribute('rx', 1);
+      if (lit) r.setAttribute('class', 'lit');
+      frag.appendChild(r);
+    }
+    svg.appendChild(frag);
+    box.querySelectorAll('.mem-fallback').forEach(function (n) { n.remove(); });
+    box.appendChild(svg);
+  });
+
+  /* 导航锚点：只在点击时平滑滚动，尊重减少动态偏好 */
+  var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  document.querySelectorAll('a[href^="#"]').forEach(function (a) {
+    a.addEventListener('click', function (e) {
+      var id = a.getAttribute('href').slice(1), target = document.getElementById(id);
+      if (!target) return;
+      e.preventDefault();
+      target.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+      history.replaceState(null, '', '#' + id);
+    });
+  });
+
+  /* 通用页签：点击 / 方向键切换，同步 aria-selected、tabindex 与 code-pane 的 hidden */
+  function bindTabs(list) {
+    var tabs = Array.prototype.slice.call(list.querySelectorAll('[role=tab]'));
+    function select(tab, focus) {
+      tabs.forEach(function (t) {
+        var on = t === tab;
+        t.setAttribute('aria-selected', on ? 'true' : 'false');
+        t.tabIndex = on ? 0 : -1;
+        var pane = document.getElementById(t.getAttribute('aria-controls'));
+        if (pane && pane.classList.contains('code-pane')) pane.hidden = !on;
+      });
+      list.dispatchEvent(new CustomEvent('tabchange', { detail: tab }));
+      if (focus) tab.focus();
+    }
+    tabs.forEach(function (t, i) {
+      t.addEventListener('click', function () { select(t); });
+      t.addEventListener('keydown', function (e) {
+        var d = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+        if (!d) return;
+        e.preventDefault();
+        select(tabs[(i + d + tabs.length) % tabs.length], true);
+      });
+    });
+  }
+  document.querySelectorAll('[role=tablist]').forEach(bindTabs);
+
+  /* 复制：复制当前可见代码块；成功才显示「已复制」 */
+  document.querySelectorAll('[data-copy]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var code = btn.closest('.code');
+      var pre = code.querySelector('.code-pane:not([hidden]) pre') || code.querySelector('pre');
+      var text = pre.textContent;
+      var label = btn.querySelector('span');
+      var icon = btn.querySelector('use');
+      var timer;
+      function finish(ok) {
+        clearTimeout(timer);
+        btn.classList.toggle('done', ok);
+        label.textContent = ok ? '已复制' : '复制失败，请手动选择';
+        icon.setAttribute('href', ok ? '#i-check' : '#i-copy');
+        timer = setTimeout(function () {
+          btn.classList.remove('done');
+          label.textContent = '复制';
+          icon.setAttribute('href', '#i-copy');
+        }, ok ? 1600 : 2600);
+      }
+      function fallback() {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = false;
+        try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+        document.body.removeChild(ta);
+        finish(ok);
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { finish(true); }, fallback);
+      } else {
+        fallback();
+      }
+    });
+  });
+})();
+</script>
+</body>
+</html>
