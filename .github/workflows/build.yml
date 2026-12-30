@@ -100,21 +100,20 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          EXT=""
-          [ "${{ matrix.os }}" = "windows-latest" ] && EXT=".exe"
           mkdir -p stage
-          cp "target/${{ matrix.target }}/release/hummingbird$EXT" stage/
-          cp LICENSE README.md stage/
-          if [ -n "$EXT" ]; then
-            7z a "hummingbird-$VERSION-${{ matrix.platform }}.zip" stage/*
+          # Windows 直接发布裸 exe（不打 zip，避免多一层目录）；Linux 打 tar.gz
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            cp "target/${{ matrix.target }}/release/hummingbird.exe" "hummingbird-$VERSION-${{ matrix.platform }}.exe"
           else
+            cp "target/${{ matrix.target }}/release/hummingbird" stage/
+            cp LICENSE README.md stage/
             tar -czf "hummingbird-$VERSION-${{ matrix.platform }}.tar.gz" -C stage hummingbird LICENSE README.md
           fi
           # 逐产物生成 .sha256（scripts/upgrade.sh 据此校验下载完整性）
           # 注意：用 if 而非 [ ] && ——glob 未命中时 [ -e ] 返回 1 会触发 set -e
           SHA256="sha256sum"
           command -v sha256sum >/dev/null 2>&1 || SHA256="shasum -a 256"
-          for f in hummingbird-*.tar.gz hummingbird-*.zip; do
+          for f in hummingbird-*.tar.gz hummingbird-*.exe; do
             if [ -e "$f" ]; then $SHA256 "$f" > "$f.sha256"; fi
           done
 
@@ -124,7 +123,7 @@ jobs:
           name: hummingbird-${{ matrix.platform }}
           path: |
             hummingbird-*.tar.gz
-            hummingbird-*.zip
+            hummingbird-*.exe
             hummingbird-*.sha256
 
   # 汇总发布（仅 tag）：聚合各启用平台产物，生成 checksums.txt；Docker 镜像推送并通过匿名拉取校验后才发 Release
@@ -149,7 +148,7 @@ jobs:
           cd assets
           # nullglob：被临时关闭的目标不产生文件时，跳过而非报错（bash -e 下裸 glob 会失败）
           shopt -s nullglob
-          files=(hummingbird-*.tar.gz hummingbird-*.zip)
+          files=(hummingbird-*.tar.gz hummingbird-*.exe)
           if [ ${#files[@]} -gt 0 ]; then sha256sum "${files[@]}" > checksums.txt; fi
           VER="${GITHUB_REF_NAME#v}"
           REPO_LC="${GITHUB_REPOSITORY,,}"
@@ -181,7 +180,7 @@ jobs:
           body_path: assets/body.md
           files: |
             assets/hummingbird-*.tar.gz
-            assets/hummingbird-*.zip
+            assets/hummingbird-*.exe
             assets/hummingbird-*.sha256
             assets/checksums.txt
 
