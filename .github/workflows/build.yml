@@ -136,8 +136,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      # 只下载二进制产物（名字均为 hummingbird-*）；build-push-action 还会产生 *.dockerbuild 摘要产物（非 zip），全量下载解包必失败
       - uses: actions/download-artifact@v4
         with:
+          pattern: hummingbird-*
           path: assets
           merge-multiple: true
 
