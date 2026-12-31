@@ -9,8 +9,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Idle RSS](https://img.shields.io/badge/idle%20RSS-7.5_MB-2ea44f)
 ![Single Binary](https://img.shields.io/badge/single%20binary-4.4_MB-blue)
+[![Website](https://img.shields.io/badge/website-hummingbird.canyuda.top-2ea44f)](https://hummingbird.canyuda.top)
 
-**中文** · [English](README.en.md)
+**中文** · [English](README.en.md) · 🌐 [项目落地页](https://hummingbird.canyuda.top)
 
 </div>
 
